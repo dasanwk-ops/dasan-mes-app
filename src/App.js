@@ -1028,7 +1028,7 @@ const [activeStep, setActiveStep] =
   }
 
   const renderContent = () => {
-    const props = { inventory, wipList, orderList, inventoryHistory, shippingHistory, furnaces, dryingRoom, masterSettings, setActiveStep, ctx };
+    const props = { inventory, wipList, orderList, inventoryHistory, shippingHistory, furnaces, dryingRoom, masterSettings, setActiveStep, ctx, isAdmin };
     // ==========================================
 // 화면 렌더링 단계의 2차 권한 방어
 // URL 조작으로 관리자 화면 진입 방지
@@ -1872,7 +1872,7 @@ function DashboardView({ inventory, wipList, orderList = [], inventoryHistory, s
         <div onClick={() => document.getElementById("master-finished-goods")?.scrollIntoView({ behavior: "smooth" })} className="bg-white rounded-xl p-6 shadow-sm border border-slate-100 flex flex-col items-center cursor-pointer hover:border-green-400 transition-all group relative overflow-hidden" data-testid="dashboard-summary-ready">
           <div className="text-slate-500 text-xs font-bold mb-1">완제품 현재고</div>
           <div className="text-3xl font-black text-green-600" data-testid="dashboard-total-ready">{readyToShipQty.toLocaleString()} EA</div>
-          <div className="text-sm text-amber-800 font-bold mt-2">출고지시 대기 {(wipList || []).filter(w=>w.currentStep==="done" && w.shippingPlan?.date && w.shippingPlan?.destination).reduce((sum,w)=>sum+Math.max(0,Math.min(Number(w.qty)||0,Number(w.shippingPlan.qty)||0)),0).toLocaleString()} EA</div>
+          <div className="text-sm text-amber-800 font-bold mt-2">출고지시 대기 {(wipList || []).filter(w=>w.currentStep==="done" && w.shippingPlan?.date && w.shippingPlan?.destination && !(shippingHistory || []).some(h=>h.sourceWipId && String(h.sourceWipId)===String(w.id) && h.remainingQty===0)).reduce((sum,w)=>sum+Math.max(0,Math.min(Number(w.qty)||0,Number(w.shippingPlan.qty)||0)),0).toLocaleString()} EA</div>
           <DashboardProductBreakdown groups={readyProductGroups} scope="ready" />
         </div>
       </div>
@@ -6274,7 +6274,8 @@ const groupShippingHistory = records => {
   return [...groups.values()].sort(compareFinishedProductGroups);
 };
 
-function Step9FinishedGoods({ wipList, shippingHistory, orderList, ctx, previewOnly = false }) {
+function Step9FinishedGoods({ wipList, shippingHistory, orderList, ctx, isAdmin = false, previewOnly = false }) {
+  const canManagePlans = isAdmin || previewOnly;
   const finishedWip = getFinishedStock(wipList, shippingHistory);
   const [shipData, setShipData] = useState({});
   const [expandedGroups, setExpandedGroups] = useState({});
@@ -6294,7 +6295,7 @@ function Step9FinishedGoods({ wipList, shippingHistory, orderList, ctx, previewO
     const p = w?.shippingPlan;
     return p && Number.isInteger(Number(p.qty)) && Number(p.qty) > 0 && p.date && p.destination ? p : null;
   };
-  const planSignature = p => JSON.stringify(p || null);
+  const planSignature = p => JSON.stringify(p ? [Number(p.qty), p.date, p.destination, p.updatedAt || "", p.revision || ""] : null);
   const plannedLots = finishedWip.filter(w => readPlan(w)).sort((a,b) =>
     readPlan(a).date.localeCompare(readPlan(b).date) || readPlan(a).destination.localeCompare(readPlan(b).destination) ||
     String(getPackagingLot(a) || a.mixLot).localeCompare(String(getPackagingLot(b) || b.mixLot)));
@@ -6314,6 +6315,7 @@ function Step9FinishedGoods({ wipList, shippingHistory, orderList, ctx, previewO
   };
   const savePlans = () => {
     if (previewOnly) return ctx.showToast("예시 화면에서는 출고지시가 저장되지 않습니다.", "info");
+    if (!isAdmin) return ctx.showToast("관리자만 출고지시를 등록할 수 있습니다.", "error");
     const destination = planDestination.trim();
     if (!selectedLots.length || selectedLots.length !== Object.keys(planSelection).length || !/^\d{4}-\d{2}-\d{2}$/.test(planDate) || !getShippingHistoryPeriod(planDate) || !destination || destination.length > 100)
       return ctx.showToast("LOT, 예상출고일, 출고처를 확인해주세요.", "error");
@@ -6325,6 +6327,7 @@ function Step9FinishedGoods({ wipList, shippingHistory, orderList, ctx, previewO
       planBusy.current = true; setPlanSaving(true);
       try {
         const now = getKST();
+        const revision = Date.now().toString() + Math.random().toString().slice(2);
         await runTransaction(db, async tx => {
           const refs = items.map(i => getDocRef("wipList",i.id));
           const snaps = await Promise.all(refs.map(ref => tx.get(ref)));
@@ -6333,7 +6336,7 @@ function Step9FinishedGoods({ wipList, shippingHistory, orderList, ctx, previewO
             if (!live || live.currentStep !== "done" || Number(live.qty) !== i.stock || planSignature(readPlan(live)) !== i.expected)
               throw new Error("재고 또는 출고지시가 변경되었습니다. 새로고침 후 다시 선택해주세요.");
           });
-          items.forEach((i,index) => tx.update(refs[index], {shippingPlan: {qty:i.qty,date:planDate,destination,updatedAt:now}}));
+          items.forEach((i,index) => tx.update(refs[index], {shippingPlan: {qty:i.qty,date:planDate,destination,updatedAt:now,revision}}));
         });
         setPlanSelection({}); setWarehouseTab("pending"); ctx.showToast("출고지시 등록 완료", "success");
       } catch(e) {ctx.showToast(e?.message || "출고지시 등록 실패","error");}
@@ -6342,6 +6345,7 @@ function Step9FinishedGoods({ wipList, shippingHistory, orderList, ctx, previewO
   };
   const cancelPlan = w => {
     if (previewOnly) return ctx.showToast("예시 화면에서는 출고지시가 저장되지 않습니다.", "info");
+    if (!isAdmin) return ctx.showToast("관리자만 출고지시를 취소할 수 있습니다.", "error");
     const expected = planSignature(readPlan(w));
     ctx.showConfirm("출고지시만 취소하시겠습니까? 현재고는 변경되지 않습니다.", async () => {
       if (planBusy.current) return;
@@ -6505,9 +6509,10 @@ transaction.set(
             "출고 완료 — 발주 진행률에 자동 반영되었습니다.",
             "success"
           );
+          const { shippingPlan: _internalPlan, ...shipmentWip } = wip;
           logProcessToGoogleSheet(
             "step9",
-            { ...wip, qty: safeQty },
+            { ...shipmentWip, qty: safeQty },
             d.operator,
             {
               equipment: d.destination,
@@ -6565,7 +6570,7 @@ transaction.set(
       <div className="flex flex-wrap gap-2" role="group" aria-label="완제품 창고 화면">
         {[["stock","전체 재고"],["pending",`출고대기 (${plannedTotal} EA)`],["history","출고이력"]].map(([id,label])=><button key={id} type="button" aria-pressed={warehouseTab===id} onClick={()=>setWarehouseTab(id)} className={`rounded-lg border px-4 py-2 font-bold ${warehouseTab===id?"bg-indigo-600 text-white":"bg-white text-slate-700"}`}>{label}</button>)}
       </div>
-      <div className={warehouseTab==="stock"?"bg-amber-50 border border-amber-200 rounded-xl p-4 space-y-3":"hidden"}>
+      <div className={warehouseTab==="stock"&&canManagePlans?"bg-amber-50 border border-amber-200 rounded-xl p-4 space-y-3":"hidden"}>
         <h3 className="font-bold text-amber-900">출고지시 등록 / 변경</h3>
         <p className="text-sm text-slate-600">아래 제품을 펼쳐 LOT를 선택하세요. 예정 수량만 지정하며 실제 재고는 출고 확정 전까지 유지됩니다.</p>
         {selectedLots.map(w=><div key={w.id} className="flex flex-wrap items-center gap-2 text-sm"><span className="font-bold">{getPackagingLot(w)||w.mixLot}</span><span>{getProductLabel(w.type)} {w.height}T · 현재고 {w.qty}EA</span><input aria-label={`예정수량 ${w.id}`} type="number" min="1" max={w.qty} value={planSelection[w.id].qty} onChange={e=>setPlanSelection(prev=>({...prev,[w.id]:{...prev[w.id],qty:e.target.value}}))} className="w-24 border rounded p-2"/><button type="button" onClick={()=>togglePlan(w)} className="text-red-600">제외</button></div>)}
@@ -6585,7 +6590,7 @@ transaction.set(
               <label className="text-xs">실제 출고량<input type="number" min="1" max={available} value={data.qty??available} onChange={e=>setPlanShipData(prev=>({...prev,[w.id]:{...prev[w.id],qty:e.target.value}}))} className="block w-24 border rounded p-2"/></label>
               <label className="text-xs">담당자<input placeholder="담당자" value={data.operator||""} onChange={e=>setPlanShipData(prev=>({...prev,[w.id]:{...prev[w.id],operator:e.target.value}}))} className="block w-28 border rounded p-2"/></label>
               <button type="button" disabled={shippingIds.includes(w.id)} onClick={()=>handleShip(w,true)} className="bg-indigo-600 text-white px-4 py-2 rounded font-bold">출고</button>
-              <button type="button" onClick={()=>editPlan(w)} className="border rounded px-3 py-2">수정</button><button type="button" disabled={planSaving} onClick={()=>cancelPlan(w)} className="border rounded px-3 py-2 text-red-700">취소</button>
+              {canManagePlans&&<><button type="button" onClick={()=>editPlan(w)} className="border rounded px-3 py-2">수정</button><button type="button" disabled={planSaving} onClick={()=>cancelPlan(w)} className="border rounded px-3 py-2 text-red-700">취소</button></>}
             </div>
           </React.Fragment>;
         })}
@@ -6623,7 +6628,7 @@ transaction.set(
   </div>
 
   <LotLink item={w} />
-  <label className="inline-flex items-center gap-1 mt-2 text-xs font-bold text-amber-800"><input type="checkbox" aria-label={`출고지시 선택 ${w.id}`} checked={Object.prototype.hasOwnProperty.call(planSelection,w.id)} onChange={()=>togglePlan(w)}/> 출고지시 선택</label>
+  {canManagePlans&&<label className="inline-flex items-center gap-1 mt-2 text-xs font-bold text-amber-800"><input type="checkbox" aria-label={`출고지시 선택 ${w.id}`} checked={Object.prototype.hasOwnProperty.call(planSelection,w.id)} onChange={()=>togglePlan(w)}/> 출고지시 선택</label>}
   {readPlan(w)&&<div className={`text-xs font-bold ${readPlan(w).date<getKST().slice(0,10)?"text-red-700":"text-amber-700"}`}>출고대기 {readPlan(w).qty} EA · {readPlan(w).date} · {readPlan(w).destination}</div>}
 </td>
                     <td className="p-3 font-bold">{getProductLabel(w.type)} {w.height}T</td>
