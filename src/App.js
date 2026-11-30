@@ -1028,7 +1028,7 @@ const [activeStep, setActiveStep] =
   }
 
   const renderContent = () => {
-    const props = { inventory, wipList, orderList, inventoryHistory, shippingHistory, furnaces, dryingRoom, masterSettings, setActiveStep, ctx, isAdmin };
+    const props = { inventory, wipList, orderList, inventoryHistory, shippingHistory, furnaces, dryingRoom, masterSettings, setActiveStep, ctx };
     // ==========================================
 // 화면 렌더링 단계의 2차 권한 방어
 // URL 조작으로 관리자 화면 진입 방지
