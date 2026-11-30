@@ -451,17 +451,18 @@ test("actual shipping handler carries new LOT through partial and full shipment"
   await screen(db, "A").print(); await screen(db, "A", { form: { operator: "담당" } }).complete();
   const start = source.indexOf("  const handleShip =", source.indexOf("function Step9FinishedGoods("));
   const handler = source.slice(start, source.indexOf("\n  const inventorySummary", start));
+  const planHelpers = source.slice(source.indexOf("  const readPlan =", source.indexOf("function Step9FinishedGoods(")), source.indexOf("  const plannedLots =", source.indexOf("function Step9FinishedGoods(")));
   for (const quantity of [3, 7]) {
     const confirmations = [], toasts = [];
     const context = vm.createContext({
       Date, db, previewOnly: false, shipData: { A: { qty: quantity, destination: "시험 출고처", operator: "담당" } },
-      shippingBusy: { current: new Set() }, setShippingIds: () => {}, setShipData: () => {},
+      shippingBusy: { current: new Set() }, setShippingIds: () => {}, setShipData: () => {}, planShipData: {}, setPlanShipData: () => {},
       getKST: () => "2026-10-16 10:00:00", serverTimestamp: () => "SERVER_TIME",
       getDocRef: ref, runTransaction: db.runTransaction, logProcessToGoogleSheet: () => {},
       ctx: { showToast: (message, type) => toasts.push({ message, type }),
         showConfirm: (_message, callback) => confirmations.push(callback()) }
     });
-    vm.runInContext(lotHelper + existingHelpers + lotReaders + handler + ";this.run=handleShip;", context);
+    vm.runInContext(lotHelper + existingHelpers + lotReaders + planHelpers + handler + ";this.run=handleShip;", context);
     await context.run(db.read("wipList/A")); await Promise.all(confirmations);
     assert.equal(toasts.at(-1).type, "success");
   }
