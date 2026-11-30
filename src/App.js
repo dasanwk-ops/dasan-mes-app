@@ -6289,6 +6289,9 @@ function Step9FinishedGoods({ wipList, shippingHistory, orderList, ctx, isAdmin 
   const [planDate, setPlanDate] = useState(() => getKST().slice(0, 10));
   const [planDestination, setPlanDestination] = useState("이엔씨");
   const [planShipData, setPlanShipData] = useState({});
+  const [batchOperator, setBatchOperator] = useState("");
+  const [batchExcluded, setBatchExcluded] = useState({});
+  const [batchRunning, setBatchRunning] = useState(false);
   const planBusy = useRef(false);
   const [planSaving, setPlanSaving] = useState(false);
   const readPlan = w => {
@@ -6368,7 +6371,7 @@ function Step9FinishedGoods({ wipList, shippingHistory, orderList, ctx, isAdmin 
   const handleShip = async (wip, planned = false) => {
     if (previewOnly) return ctx.showToast("예시 화면에서는 실제 출고가 저장되지 않습니다.", "info");
     const expectedPlan = readPlan(wip);
-    const d = planned ? {qty:planShipData[wip.id]?.qty ?? Math.min(Number(wip.qty), Number(expectedPlan?.qty || 0)), destination:expectedPlan?.destination, operator:planShipData[wip.id]?.operator} : (shipData[wip.id] || {});
+    const d = planned ? {qty:planShipData[wip.id]?.qty ?? Math.min(Number(wip.qty), Number(expectedPlan?.qty || 0)), destination:expectedPlan?.destination, operator:planShipData[wip.id]?.operator?.trim() || batchOperator.trim()} : (shipData[wip.id] || {});
     const safeQty = Number(d.qty);
     if (planned && (!expectedPlan || safeQty > Number(expectedPlan.qty))) return ctx.showToast("출고 예정 수량을 초과할 수 없습니다.","error");
 
@@ -6532,6 +6535,124 @@ transaction.set(
     );
   };
 
+  const handleBatchShip = (group) => {
+    if (previewOnly) return ctx.showToast("예시 화면에서는 실제 출고가 저장되지 않습니다.", "info");
+    const operator = batchOperator.trim();
+    if (!operator) return ctx.showToast("일괄 출고 담당자를 입력해주세요.", "error");
+    const selected = group.filter(w => !batchExcluded[w.id]);
+    if (!selected.length) return ctx.showToast("출고할 LOT를 선택해주세요.", "error");
+    if (selected.length > 200) return ctx.showToast("한 번에 최대 200 LOT까지 처리할 수 있습니다.", "error");
+    const items = selected.map(w => {
+      const plan = readPlan(w);
+      return { w, plan, qty: Number(planShipData[w.id]?.qty ?? Math.min(Number(w.qty), Number(plan?.qty || 0))) };
+    });
+    if (items.some(i => !i.plan || !Number.isInteger(i.qty) || i.qty <= 0 || i.qty > Number(i.w.qty) || i.qty > Number(i.plan.qty)))
+      return ctx.showToast("선택된 LOT의 실제 출고량을 확인해주세요.", "error");
+    const destination = items[0].plan.destination, date = items[0].plan.date;
+    if (items.some(i=>i.plan.destination !== destination || i.plan.date !== date)) return ctx.showToast("같은 날짜와 출고처의 LOT만 일괄 출고할 수 있습니다.", "error");
+    const total = items.reduce((sum,i)=>sum+i.qty,0);
+    ctx.showConfirm(`${date} · ${destination} / 담당자: ${operator}\n선택한 ${items.length} LOT, 총 ${total} EA를 실제 출고하시겠습니까?\n${items.map(i=>`${getPackagingLot(i.w)||i.w.mixLot}: ${i.qty} EA`).join("\n")}`, async () => {
+      if (items.some(i=>shippingBusy.current.has(i.w.id)) || shippingBusy.current.size>0) return ctx.showToast("다른 출고 처리가 진행 중입니다.", "error");
+      items.forEach(i=>shippingBusy.current.add(i.w.id));
+      setShippingIds([...shippingBusy.current]);setBatchRunning(true);
+      try {
+        const curTime = getKST();
+        const ids = items.map((i,index)=>Date.now().toString()+Math.random().toString().slice(2,10)+String(index).padStart(3,"0"));
+        await runTransaction(db, async transaction => {
+          const refs = items.map(i=>getDocRef("wipList",i.w.id));
+          const snaps = await Promise.all(refs.map(ref=>transaction.get(ref)));
+          const validated = items.map((item,index)=>{
+            const snap=snaps[index], live=snap.exists()?snap.data():null;
+            const livePlan=readPlan(live), liveQty=Number(live?.qty);
+            if (!live || live.currentStep!=="done" || liveQty!==Number(item.w.qty) || planSignature(livePlan)!==planSignature(item.plan) || item.qty>liveQty || item.qty>Number(livePlan?.qty||0))
+              throw new Error(`${getPackagingLot(item.w)||item.w.mixLot}: 재고 또는 출고지시가 변경되었습니다. 전체 출고를 취소했습니다. 다시 확인해주세요.`);
+            return {item,live,livePlan,liveQty,wipRef:refs[index],hid:ids[index]};
+          });
+          validated.forEach(({item,live,livePlan,liveQty,wipRef,hid})=>{
+            const wip=item.w, safeQty=item.qty, d={destination,operator};
+            const remainingPlanQty = Math.min(liveQty-safeQty, Math.max(0,Number(livePlan.qty)-safeQty));
+            const shippingLot =
+  getPackagingLot(live) ||
+  live.mixLot;
+
+transaction.set(
+  getDocRef(
+    "shippingHistory",
+    hid
+  ),
+  {
+    id: hid,
+    sourceWipId: wip.id,
+    isExperimental: live.isExperimental === true,
+    includeShrinkageSpecimen: includesShrinkageSpecimen(live),
+    productionPurpose: live.productionPurpose || (live.isExperimental ? "실험용 / TEST" : "일반 생산"),
+    shrinkageRate: live.shrinkageRate ?? null,
+    shrinkageStatus: live.shrinkageStatus || "measured",
+    stockBeforeQty: liveQty,
+    remainingQty: liveQty - safeQty,
+
+    orderId:
+      live.orderId || "",
+
+    // 고객/제품에 표시되는 실제 LOT
+    lot: shippingLot,
+    packLot: shippingLot,
+
+    // 생산 추적용 LOT
+    originalLot:
+      live.mixLot,
+    productionLot: getTraceMixLot(live),
+
+    type:
+      live.type,
+
+    height:
+      live.height,
+
+    weight:
+      live.weight || "",
+
+    qty:
+      safeQty,
+
+    destination:
+      d.destination,
+
+    operator:
+      d.operator,
+
+    date:
+      curTime.slice(0, 16),
+
+    details:
+      live.details || "",
+
+    createdAt:
+      serverTimestamp(),
+  }
+);
+             
+
+            const remainQty = liveQty - safeQty;
+            if (remainQty <= 0) {
+              transaction.delete(wipRef);
+            } else {
+              transaction.update(wipRef, livePlan ? { qty: remainQty, shippingPlan: remainingPlanQty > 0 ? {...livePlan,qty:remainingPlanQty,updatedAt:curTime} : null } : { qty: remainQty });
+            }
+          });
+        });
+        const clear = prev=>{const next={...prev};items.forEach(i=>delete next[i.w.id]);return next;};
+        setPlanShipData(clear);setShipData(clear);setBatchExcluded(clear);
+        ctx.showToast(`일괄 출고 완료 — ${items.length} LOT / ${total} EA`,"success");
+        items.forEach(({w,qty})=>{
+          const {shippingPlan:_internalPlan,...shipmentWip}=w;
+          logProcessToGoogleSheet("step9",{...shipmentWip,qty},operator,{equipment:destination,details:w.details?"이력포함출고":"일반출고"});
+        });
+      } catch(e){ctx.showToast(e?.message||"일괄 출고 실패","error");}
+      finally {items.forEach(i=>shippingBusy.current.delete(i.w.id));setShippingIds([...shippingBusy.current]);setBatchRunning(false);}
+    });
+  };
+
   const inventorySummary = finishedWip.reduce((acc, curr) => {
     const productType = getProductLabel(curr.type);
     const k = `${productType}_${curr.height}`;
@@ -6579,16 +6700,28 @@ transaction.set(
       <div className={warehouseTab==="pending"?"bg-white rounded-xl shadow-sm border p-4 space-y-3":"hidden"}>
         <h3 className="font-bold text-lg text-amber-800">출고대기 · {plannedLots.length} LOT / {plannedTotal} EA</h3>
         {!plannedLots.length && <p className="text-slate-500 py-6 text-center">등록된 출고지시가 없습니다.</p>}
+        {plannedLots.length>0 && <div className="flex flex-wrap items-center gap-3 bg-indigo-50 border border-indigo-200 rounded-lg p-3">
+          <label className="font-bold text-sm">출고 담당자 <input aria-label="일괄 출고 담당자" placeholder="담당자 한 번 입력" value={batchOperator} onChange={e=>setBatchOperator(e.target.value)} className="border rounded p-2 bg-white w-40"/></label>
+          <span className="text-xs text-slate-600">선택된 LOT를 날짜·출고처별로 일괄 출고합니다. 개별 출고에도 공통 담당자가 적용됩니다.</span>
+        </div>}
         {plannedLots.map((w,index)=>{
           const p=readPlan(w), previous=index?readPlan(plannedLots[index-1]):null, newGroup=!previous||previous.date!==p.date||previous.destination!==p.destination;
-          const total= newGroup ? plannedLots.filter(x=>readPlan(x).date===p.date&&readPlan(x).destination===p.destination).reduce((sum,x)=>sum+Math.min(Number(x.qty),Number(readPlan(x).qty)),0):0;
+          const group= newGroup ? plannedLots.filter(x=>readPlan(x).date===p.date&&readPlan(x).destination===p.destination):[];
+          const total=group.reduce((sum,x)=>sum+Math.min(Number(x.qty),Number(readPlan(x).qty)),0);
+          const picked=group.filter(x=>!batchExcluded[x.id]);
+          const pickedQty=picked.reduce((sum,x)=>sum+(Number(planShipData[x.id]?.qty??Math.min(Number(x.qty),Number(readPlan(x).qty)))||0),0);
           const data=planShipData[w.id]||{}, available=Math.min(Number(w.qty),Number(p.qty));
           return <React.Fragment key={w.id}>
-            {newGroup && <div className={`font-bold p-3 rounded ${p.date<getKST().slice(0,10)?"bg-red-50 text-red-700":"bg-amber-50 text-amber-800"}`}>{p.date} · {p.destination} · {total} EA {p.date<getKST().slice(0,10)?"(일정 경과)":""}</div>}
+            {newGroup && <div className={`font-bold p-3 rounded flex flex-wrap items-center gap-3 ${p.date<getKST().slice(0,10)?"bg-red-50 text-red-700":"bg-amber-50 text-amber-800"}`}>
+              <label className="flex items-center gap-2"><input type="checkbox" aria-label={`${p.date} ${p.destination} 전체 선택`} checked={picked.length===group.length} disabled={batchRunning} onChange={e=>{const checked=e.target.checked;setBatchExcluded(prev=>{const next={...prev};group.forEach(x=>{if(checked)delete next[x.id];else next[x.id]=true;});return next;});}}/> 전체 선택</label>
+              <span className="flex-1">{p.date} · {p.destination} · {total} EA {p.date<getKST().slice(0,10)?"(일정 경과)":""}</span>
+              <button type="button" data-testid="batch-ship" disabled={!picked.length||shippingIds.length>0||batchRunning} onClick={()=>handleBatchShip(group)} className="bg-indigo-600 text-white px-4 py-2 rounded font-bold disabled:opacity-50">일괄 출고 · {picked.length} LOT / {pickedQty} EA</button>
+            </div>}
             <div className="flex flex-wrap items-center gap-3 border-b p-3" data-testid={`planned-lot-${w.id}`}>
+              <input type="checkbox" aria-label={`일괄 출고 선택 ${w.id}`} checked={!batchExcluded[w.id]} disabled={batchRunning} onChange={e=>setBatchExcluded(prev=>({...prev,[w.id]:!e.target.checked}))}/>
               <div className="min-w-48 flex-1"><div className="font-bold text-indigo-700">{getPackagingLot(w)||w.mixLot}</div><LotLink item={w}/><div>{getProductLabel(w.type)} {w.height}T · 현재고 {w.qty} EA</div><div className="text-amber-700 font-bold">출고대기 {p.qty} EA</div>{Number(p.qty)>Number(w.qty)&&<p className="text-red-700 text-xs">재고 부족 · 지시 수량 확인 필요</p>}</div>
               <label className="text-xs">실제 출고량<input type="number" min="1" max={available} value={data.qty??available} onChange={e=>setPlanShipData(prev=>({...prev,[w.id]:{...prev[w.id],qty:e.target.value}}))} className="block w-24 border rounded p-2"/></label>
-              <label className="text-xs">담당자<input placeholder="담당자" value={data.operator||""} onChange={e=>setPlanShipData(prev=>({...prev,[w.id]:{...prev[w.id],operator:e.target.value}}))} className="block w-28 border rounded p-2"/></label>
+              <label className="text-xs">담당자<input placeholder="담당자" value={data.operator||batchOperator} onChange={e=>setPlanShipData(prev=>({...prev,[w.id]:{...prev[w.id],operator:e.target.value}}))} className="block w-28 border rounded p-2"/></label>
               <button type="button" disabled={shippingIds.includes(w.id)} onClick={()=>handleShip(w,true)} className="bg-indigo-600 text-white px-4 py-2 rounded font-bold">출고</button>
               {canManagePlans&&<><button type="button" onClick={()=>editPlan(w)} className="border rounded px-3 py-2">수정</button><button type="button" disabled={planSaving} onClick={()=>cancelPlan(w)} className="border rounded px-3 py-2 text-red-700">취소</button></>}
             </div>
