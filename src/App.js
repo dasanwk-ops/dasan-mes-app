@@ -850,6 +850,13 @@ const getFurnaceSlots = (fid, slotData = {}) => String(fid) === "lab"
   ? (Object.keys(slotData).length ? Object.keys(slotData) : ["SINGLE"]).map(id => ({ id, label: "단일 공간" })) : STANDARD_FURNACE_SLOTS;
 const getFurnaceSlotLabel = slotId => isLabSlotId(slotId) ? "단일 공간"
   : STANDARD_FURNACE_SLOTS.find(slot => slot.id === slotId)?.label || slotId;
+const isSeparateHeatPosition = (fid, slotId) => /^[12]$/.test(String(fid)) && /^[LR][16]$/.test(slotId);
+const getHeatPositionMixLot = (fid, slotId, mixLot) => {
+  const source = String(mixLot || "").trim();
+  if (!/^MIX-.+/i.test(source)) return "";
+  const suffix = `-H${fid}-${slotId}`;
+  return source.endsWith(suffix) ? source : source + suffix;
+};
 
 const DEFAULT_FURNACES = {
   1: { isHeating: false, temp: "1050", operator: "", memo: "", slotData: {} },
@@ -3633,7 +3640,14 @@ function Step5HeatTreatment({ wipList, furnaces, masterSettings, ctx }) {
     }
     const maxQty = String(fid) === "lab" ? Math.min(available, remain) : remain;
     const defaultQty = String(fid) === "lab" ? maxQty : Math.min(28, remain);
-    setPromptData({ isOpen: true, message: `[${getFurnaceLabel(fid)} · ${getFurnaceSlotLabel(slotId)}] 배정할 수량을 입력하세요. (최대 ${maxQty}개 가능)`, max: maxQty, val: defaultQty.toString(), fid: fid, slotId: slotId });
+    const wip = wipList.find(w => w.id === selectedWipId);
+    const separateHeatLot = isSeparateHeatPosition(fid, slotId);
+    const heatMixLot = separateHeatLot ? getHeatPositionMixLot(fid, slotId, wip?.mixLot) : "";
+    if (separateHeatLot && !heatMixLot) {
+      setAlertModal({ isOpen: true, message: "위치별 LOT를 만들려면 원본 MIX LOT 번호가 필요합니다.", type: "warning" });
+      return;
+    }
+    setPromptData({ isOpen: true, message: `[${getFurnaceLabel(fid)} · ${getFurnaceSlotLabel(slotId)}] 배정할 수량을 입력하세요. (최대 ${maxQty}개 가능)`, max: maxQty, val: defaultQty.toString(), fid, slotId, wipId: selectedWipId, heatMixLot });
   };
 
   const confirmPrompt = async () => {
@@ -3642,15 +3656,36 @@ function Step5HeatTreatment({ wipList, furnaces, masterSettings, ctx }) {
       setAlertModal({ isOpen: true, message: `수량은 1에서 ${promptData.max} 사이로 입력해주세요.`, type: "warning" });
       return;
     }
-    const w = wipList.find(i => i.id === selectedWipId);
-    const fid = promptData.fid;
+    const { fid, slotId, wipId, heatMixLot } = promptData;
+    const w = wipList.find(i => i.id === wipId);
     const f = furnaces[fid] || {};
-    
-    const newSlotData = { ...f.slotData, [promptData.slotId]: { 
-        wipId: selectedWipId, mixLot: w.mixLot, type: w.type, height: w.height, qty: qty
-    }};
-
-    try { await updateSlotData(fid, newSlotData); }
+    if (!w || w.currentStep !== "step5" || f.isHeating || f.slotData?.[slotId] || qty > getRemainingQty(wipId)) {
+      setAlertModal({ isOpen: true, message: "배정할 LOT 또는 전기로 상태가 변경되었습니다. 다시 선택하세요.", type: "warning" });
+      return;
+    }
+    const slot = { wipId, mixLot: w.mixLot, type: w.type, height: w.height, qty };
+    try {
+      if (heatMixLot) {
+        await runTransaction(getFirestore(), async tx => {
+          const ref = getDocRef("equipment", "furnaces");
+          const liveEquipment = await tx.get(ref);
+          const liveWip = await tx.get(getDocRef("wipList", wipId));
+          const live = liveEquipment.exists() ? liveEquipment.data() : {};
+          const current = live[fid] || DEFAULT_FURNACES[fid];
+          const source = liveWip.exists() ? liveWip.data() : null;
+          const allocated = HEAT_FURNACE_IDS.flatMap(id => Object.values(live[id]?.slotData || {}))
+            .filter(item => item.wipId === wipId).reduce((sum, item) => sum + Number(item.qty), 0);
+          if (current.isHeating || current.slotData?.[slotId] || source?.currentStep !== "step5" ||
+              !Number.isInteger(Number(source.qty)) || !(allocated + qty <= Number(source.qty)) ||
+              source.mixLot !== w.mixLot || source.type !== w.type || source.height !== w.height) {
+            throw new Error("배정할 LOT 또는 전기로 상태가 변경되었습니다. 다시 선택하세요.");
+          }
+          tx.set(ref, { ...live, [fid]: { ...current, slotData: { ...current.slotData, [slotId]: { ...slot, separateHeatLot: true } } } });
+        });
+      } else {
+        await updateSlotData(fid, { ...f.slotData, [slotId]: slot });
+      }
+    }
     catch (e) { setAlertModal({ isOpen: true, message: e.message, type: "error" }); return; }
     setPromptData({ isOpen: false, message: "", max: 0, val: "", fid: null, slotId: null });
   };
@@ -3743,7 +3778,7 @@ await setDoc(
       });
 
       try {
-        await runTransaction(db, async (transaction) => {
+        const heatProcessLogs = await runTransaction(db, async (transaction) => {
            // ==========================================
            // 1. [READ 단계] 업데이트할 모든 문서를 먼저 읽어옵니다.
            // ==========================================
@@ -3779,116 +3814,82 @@ for (const wId of Object.keys(grouped)) {
   }
 }
 const completedAt = getKST();
+const assignmentsBySlot = new Map();
+const processLogs = [];
 
-for (const wId of Object.keys(grouped)) {
+for (const [wId, load] of Object.entries(grouped)) {
   const snap = wipSnaps[wId];
+  const source = snap.data();
+  const independentSlots = load.furnaceSlots.filter(({ slotId }) =>
+    slotData[slotId].separateHeatLot === true && isSeparateHeatPosition(fid, slotId));
+  const sharedSlots = load.furnaceSlots.filter(slot => !independentSlots.includes(slot));
+  const lots = independentSlots.map(slot => ({ slots: [slot], separate: true }));
+  // Keep the original record and LOT number for the ordinary positions when present.
+  if (sharedSlots.length) lots.unshift({ slots: sharedSlots, separate: false });
 
-  if (snap && snap.exists()) {
-    const currentWip = snap.data();
+  if (independentSlots.length && (load.furnaceSlots.some(slot => !Number.isInteger(slot.qty) || slot.qty <= 0) ||
+      independentSlots.some(slot => slotData[slot.slotId].mixLot !== source.mixLot) ||
+      Object.entries(furnaceSnap.data()).some(([otherFid, other]) => String(fid) !== otherFid &&
+        Object.values(other?.slotData || {}).some(slot => slot.wipId === wId)))) {
+    throw new Error("위치별 LOT를 만들 수 없습니다. 원본 MIX LOT 번호, 다른 전기로 배정 및 슬롯 수량을 확인하세요.");
+  }
 
-    const enrichedSlots =
-      grouped[wId].furnaceSlots.map((slot) => ({
-        furnaceId: slot.fid,
-        slotId: slot.slotId,
-        slotLabel:
-          getFurnaceSlotLabel(slot.slotId),
-        qty: Number(slot.qty) || 0,
-      }));
+  for (const [index, { slots, separate }] of lots.entries()) {
+    const slotId = slots[0].slotId;
+    const mixLot = separate ? getHeatPositionMixLot(fid, slotId, source.mixLot) : source.mixLot;
+    if (separate && !mixLot) throw new Error("위치별 LOT의 원본 MIX LOT 번호를 확인하세요.");
 
+    const ref = index === 0 ? snap.ref : doc(getColRef("wipList"));
+    const id = index === 0 ? wId : ref.id;
+    const enrichedSlots = slots.map(slot => ({
+      furnaceId: fid, slotId: slot.slotId, slotLabel: getFurnaceSlotLabel(slot.slotId), qty: slot.qty,
+    }));
+    const qty = slots.reduce((sum, slot) => sum + slot.qty, 0);
     const slotSummary = enrichedSlots
-      .map(
-        (slot) =>
-          `${getFurnaceLabel(slot.furnaceId)} ${slot.slotLabel}(${slot.qty}EA)`
-      )
-      .join(", ");
-
-    const heatRecord =
-      `[${completedAt}] [열처리완료] ` +
-      `${slotSummary} | ` +
-      `온도:${f.temp || "1050"}°C | ` +
-      `담당:${f.operator || "미입력"}` +
-      `${
-        f.memo
-          ? ` | 메모:${f.memo}`
-          : ""
-      }`;
-
-    const previousHeatHistory =
-      Array.isArray(
-        currentWip.heatTreatmentHistory
-      )
-        ? currentWip.heatTreatmentHistory
-        : [];
-
-    transaction.update(snap.ref, {
+      .map(slot => `${getFurnaceLabel(slot.furnaceId)} ${slot.slotLabel}(${slot.qty}EA)`).join(", ");
+    const lineageText = separate ? ` | 원본 MIX LOT:${source.mixLot}` : "";
+    const heatRecord = `[${completedAt}] [열처리완료] ${slotSummary} | 온도:${f.temp || "1050"}°C | 담당:${f.operator || "미입력"}` +
+      (f.memo ? ` | 메모:${f.memo}` : "") + lineageText;
+    const update = {
       currentStep: "step5_shrink",
-
-      // 마지막 열처리 슬롯
       furnaceSlots: enrichedSlots,
-
-      // 구조화된 열처리 이력
       heatTreatmentHistory: [
-        ...previousHeatHistory,
-        {
-          furnaceId: fid,
-          startedAt:
-            f.startedAt || "",
-          completedAt,
-          temperature:
-            f.temp || "1050",
-          operator:
-            f.operator || "",
-          memo:
-            f.memo || "",
-          slots: enrichedSlots,
-        },
+        ...(Array.isArray(source.heatTreatmentHistory) ? source.heatTreatmentHistory : []),
+        { furnaceId: fid, startedAt: f.startedAt || "", completedAt, temperature: f.temp || "1050",
+          operator: f.operator || "", memo: f.memo || "", slots: enrichedSlots },
       ],
+      details: `${source.details || ""}\n${heatRecord}`,
+    };
 
-      // 기존 타임라인에도 사람이 읽을 수 있게 기록
-      details:
-        `${currentWip.details || ""}\n` +
-        heatRecord,
-    });
+    const base = lots.length > 1 ? splitPackagingIdentity({ ...source, id: wId }) : source;
+    const nextWip = { ...base, ...update, id, qty };
+    if (separate) {
+      nextWip.mixLot = mixLot;
+      nextWip.heatPositionLot = { sourceMixLot: source.mixLot, sourceWipId: wId, furnaceId: fid, slotId };
+      // A legacy trace alias must not cause two position LOTs to share one Sheets key.
+      if (source.originalLot) nextWip.originalLot = mixLot;
+      if (source.productionLot) nextWip.productionLot = mixLot;
+    }
+    if (separate || lots.length > 1) transaction.set(ref, nextWip);
+    else transaction.update(ref, update);
+
+    slots.forEach(slot => assignmentsBySlot.set(slot.slotId, {
+      wipId: id, mixLot: separate ? mixLot : slotData[slot.slotId].mixLot,
+    }));
+    processLogs.push({ wip: nextWip, slotSummary, lineageText });
   }
 }
 
-           // B. 수축률 측정대로 12칸 데이터 복사
+           // Copy the batch to the measuring desk, with each position linked to its resulting WIP.
            const currentDesks = shrinkSnap.exists() ? shrinkSnap.data() : { 1: {step: 0, slotData: {}}, 2: {step: 0, slotData: {}} };
-           const newShrinkSlotData = {};
-           Object.entries(slotData).forEach(([slotId, s]) => {
-             newShrinkSlotData[slotId] = {
-  wipId: s.wipId,
-  mixLot: s.mixLot,
-  type: s.type,
-  height: s.height,
-  qty: s.qty,
-
-  // 열처리 위치 추적정보
-  furnaceId: fid,
-  furnaceSlotId: slotId,
-  furnaceSlotLabel:
-    getFurnaceSlotLabel(slotId),
-
-  heatStartedAt:
-    f.startedAt || "",
-
-  heatCompletedAt:
-    completedAt,
-
-  heatTemperature:
-    f.temp || "1050",
-
-  measurements: [
-    {
-      position: "",
-      preArea: "",
-      postArea: "",
-      calcShrink: "",
-      calcExpand: ""
-    }
-  ]
-};
-           });
+           const newShrinkSlotData = Object.fromEntries(Object.entries(slotData).map(([slotId, s]) => [
+             slotId, {
+               ...assignmentsBySlot.get(slotId), type: s.type, height: s.height, qty: s.qty,
+               furnaceId: fid, furnaceSlotId: slotId, furnaceSlotLabel: getFurnaceSlotLabel(slotId),
+               heatStartedAt: f.startedAt || "", heatCompletedAt: completedAt, heatTemperature: f.temp || "1050",
+               measurements: [{ position: "", preArea: "", postArea: "", calcShrink: "", calcExpand: "" }],
+             },
+           ]));
            const incoming = {
              batchId: `${fid}-${f.startedAt || completedAt}-${Date.now()}`,
              revision: 0, createdAt: completedAt, step: 1,
@@ -3914,21 +3915,17 @@ for (const wId of Object.keys(grouped)) {
   startedAt: ""
 };
            transaction.set(furnaceRef, currentFurnaces);
+           return processLogs;
         });
 
         // Firestore 트랜잭션이 성공한 뒤에만 Google Sheets에 열처리 완료 로그를 남깁니다.
         // 트랜잭션 내부에서 외부 HTTP 요청을 보내면 재시도 시 중복 기록될 수 있으므로 반드시 밖에서 실행합니다.
-        const heatProcessLogs = Object.entries(grouped).map(([wId, info]) => {
-          const originalWip = wipList.find(w => w.id === wId) || {};
-          return { wip: { ...originalWip, qty: info.qty }, operator: f.operator || "현장작업자",
-            slotSummary: info.furnaceSlots.map(slot => `${getFurnaceLabel(slot.fid)} ${getFurnaceSlotLabel(slot.slotId)}(${slot.qty}EA)`).join(", ") };
-        });
         await Promise.all(
           heatProcessLogs.map((item) =>
             logProcessToGoogleSheet(
               "step5",
               item.wip,
-              item.operator,
+              f.operator || "현장작업자",
               {
   equipment:
     `${getFurnaceLabel(fid)}`,
@@ -3940,6 +3937,7 @@ for (const wId of Object.keys(grouped)) {
   details:
     `열처리 완료 | ` +
     `${item.slotSummary}` +
+    item.lineageText +
     `${
       f.memo
         ? ` | 메모:${f.memo}`
@@ -3995,10 +3993,14 @@ for (const wId of Object.keys(grouped)) {
                       {slots.map(slot => {
                         const sData = f.slotData?.[slot.id];
                         const isEmpty = !sData;
+                        const separatePosition = isSeparateHeatPosition(id, slot.id);
+                        const heatMixLot = separatePosition && sData?.separateHeatLot
+                          ? getHeatPositionMixLot(id, slot.id, sData.mixLot) : "";
                         if (isEmpty) return (
-                            <div key={slot.id} onClick={() => handleSlotClick(id, slot.id)} className={`border-2 border-dashed border-slate-300 rounded-xl p-2 min-h-[60px] flex items-center justify-center ${!isH ? 'bg-white hover:bg-indigo-50 cursor-pointer' : 'bg-white/50 cursor-not-allowed'}`}>
-                              <span className="text-xs text-slate-400 font-bold">{slot.label} {!isH && "+"}</span>
-                            </div>
+                            <button key={slot.id} type="button" disabled={isH} onClick={() => handleSlotClick(id, slot.id)} className={`border-2 border-dashed rounded-xl p-2 min-h-[60px] flex flex-col items-center justify-center ${separatePosition ? 'border-amber-300 bg-amber-50 text-amber-900' : 'border-slate-300 bg-white text-slate-500'} ${!isH ? 'hover:bg-indigo-50 cursor-pointer' : 'opacity-60 cursor-not-allowed'}`}>
+                              <span className="text-xs font-bold">{slot.label} {!isH && "+"}</span>
+                              {separatePosition && <span className="text-[11px] mt-0.5">별도 LOT</span>}
+                            </button>
                         );
 
                         return (
@@ -4007,7 +4009,9 @@ for (const wId of Object.keys(grouped)) {
                             {!isH && <button aria-label={`${sData.mixLot} 배정 제거`} onClick={(e) => handleRemoveSlot(id, slot.id, e)} className="absolute top-1 right-1 text-red-400 hover:text-red-600 font-black text-xs bg-white rounded-full w-5 h-5 flex items-center justify-center shadow border border-red-100">✕</button>}
                             
                             <div className="w-full flex flex-col items-center mt-3">
-                              <div className="text-[10px] font-mono text-slate-500 mb-0.5 bg-slate-100 px-1 rounded truncate max-w-full">{compact ? sData.mixLot : sData.mixLot.slice(-6)}</div>
+                              {heatMixLot
+                                ? <div className="text-xs font-bold font-mono text-amber-900 bg-amber-50 px-1 rounded break-all text-center" title={heatMixLot}>{heatMixLot}</div>
+                                : <div className="text-[10px] font-mono text-slate-500 mb-0.5 bg-slate-100 px-1 rounded truncate max-w-full" title={sData.mixLot}>{compact ? sData.mixLot : sData.mixLot.slice(-6)}</div>}
                               <div className="font-black text-slate-800 text-sm sm:text-base mt-1 leading-tight">{getProductLabel(sData.type)} {sData.height}T</div>
                               <div className="text-xs font-bold text-indigo-600 mt-1 bg-indigo-50 px-2 py-0.5 rounded-full border border-indigo-100">{sData.qty}개</div>
                             </div>
@@ -4104,6 +4108,7 @@ for (const wId of Object.keys(grouped)) {
           <div className="bg-white p-6 sm:p-8 rounded-2xl shadow-2xl max-w-sm w-full transform transition-all border-2 border-slate-200">
             <h3 className="text-xl font-black text-slate-800 mb-3 flex items-center gap-2">📦 수량 배정</h3>
             <p className="text-slate-600 font-medium mb-6">{promptData.message}</p>
+            {promptData.heatMixLot && <p className="mb-4 rounded-lg bg-amber-50 p-3 text-sm text-amber-900">열처리 완료 시 별도 LOT <strong className="block break-all">{promptData.heatMixLot}</strong></p>}
             <div className="mb-8"><input type="number" max={promptData.max} min="1" value={promptData.val} onChange={(e) => setPromptData({ ...promptData, val: e.target.value })} onKeyDown={(e) => e.key === 'Enter' && confirmPrompt()} className="w-full border-2 border-indigo-200 focus:border-indigo-500 p-4 rounded-xl text-center text-3xl font-black text-indigo-700 outline-none" autoFocus /></div>
             <div className="flex gap-3">
               <button onClick={() => setPromptData({ isOpen: false, message: '', max: 0, val: '', fid: null, slotId: null })} className="w-1/3 bg-slate-100 hover:bg-slate-200 text-slate-700 py-3 rounded-xl font-bold text-lg outline-none">취소</button>
