@@ -7,6 +7,8 @@ const path = require('node:path');
 const vm = require('node:vm');
 
 const source = fs.readFileSync(path.join(__dirname, '../src/App.js'), 'utf8');
+const packagingCode = fs.readFileSync(path.join(__dirname, '../src/packagingLot.js'), 'utf8')
+  .replaceAll('export const ', 'const ');
 function section(start, end) {
   const from = source.indexOf(start);
   const to = source.indexOf(end, from);
@@ -29,21 +31,25 @@ const baseFurnace = () => sorted({
   },
 });
 
-function setup({ live = baseFurnace(), screen = live, wip, desks = {}, legacy = false, fid = "1" } = {}) {
+function setup({ live = baseFurnace(), screen = live, wip, desks = {}, legacy = false, fid = "1", failCommit = false, retryOnce = false } = {}) {
   const otherFurnace = { isHeating: true, memo: 'Keep other furnace', slotData: {} };
+  const otherFid = String(fid) === '2' ? '1' : '2';
   let data = {
-    'equipment/furnaces': { [fid]: clone(live), 2: clone(otherFurnace) },
+    'equipment/furnaces': { [fid]: clone(live), [otherFid]: clone(otherFurnace) },
     'equipment/shrinkDesks': clone(desks),
   };
   if (wip !== null) data['wipList/w1'] = wip || {
-    id: 'w1', currentStep: 'step5', qty: 10, details: 'Prior history',
+    id: 'w1', mixLot: 'TEST-LOT', currentStep: 'step5', qty: 10, details: 'Prior history',
     heatTreatmentHistory: [{ furnaceId: '2', completedAt: 'prior cycle' }],
   };
   const alerts = [], logs = [];
-  let commits = 0;
+  let commits = 0, autoId = 0;
+  const refPath = ref => typeof ref === 'string' ? ref : ref.path;
   const context = vm.createContext({
     getFirestore: () => ({}),
     getDocRef: (collection, id) => `${collection}/${id}`,
+    getColRef: collection => collection,
+    doc: collection => { const id = `auto-${++autoId}`; return { id, path: `${collection}/${id}` }; },
     getKST: () => '2026-09-23 12:00:00',
     cloneDeep: clone,
     getFurnaceSlotLabel: slot => slot,
@@ -54,16 +60,20 @@ function setup({ live = baseFurnace(), screen = live, wip, desks = {}, legacy = 
     console: { error: () => {} },
     logProcessToGoogleSheet: async (...args) => logs.push(args),
     runTransaction: async (_db, callback) => {
-      const writes = [];
-      await callback({
+      let writes, result;
+      for (let attempt = 0; attempt < (retryOnce ? 2 : 1); attempt++) {
+        writes = [];
+        result = await callback({
         get: async ref => {
           assert.equal(writes.length, 0, 'All reads precede writes');
-          const value = data[ref];
+          const value = data[refPath(ref)];
           return { ref, exists: () => value !== undefined, data: () => clone(value) };
         },
-        update: (ref, value) => writes.push(['update', ref, clone(value)]),
-        set: (ref, value) => writes.push(['set', ref, clone(value)]),
-      });
+        update: (ref, value) => writes.push(['update', refPath(ref), clone(value)]),
+        set: (ref, value) => writes.push(['set', refPath(ref), clone(value)]),
+        });
+      }
+      if (failCommit) throw new Error('Simulated atomic commit failure');
       const next = clone(data);
       for (const [kind, ref, value] of writes) {
         if (kind === 'update') assert.ok(next[ref], 'Cannot update missing WIP');
@@ -71,9 +81,10 @@ function setup({ live = baseFurnace(), screen = live, wip, desks = {}, legacy = 
       }
       data = next;
       commits++;
+      return result;
     },
   });
-  vm.runInContext(stateCode, context);
+  vm.runInContext(packagingCode + '\n' + stateCode, context);
   context.screen = clone(screen);
   context.fid = fid;
   vm.runInContext('furnaces[fid] = { ...DEFAULT_FURNACES[fid], ...screen };', context);
@@ -83,7 +94,7 @@ function setup({ live = baseFurnace(), screen = live, wip, desks = {}, legacy = 
   ) : handlerCode;
   vm.runInContext(`${handler}\nthis.complete = toggleHeating;`, context);
   return { complete: () => context.complete(fid), alerts, logs,
-    data: () => clone(data), commits: () => commits, otherFurnace };
+    data: () => clone(data), commits: () => commits, otherFurnace, otherFid };
 }
 
 test('reproduces the old false conflict with Firestore-sorted keys', async () => {
@@ -269,4 +280,274 @@ test('specimen-included experiments match ordinary powder for all quantities and
     assert.equal(context.powder({...experimental,includeShrinkageSpecimen:false}),singleWeight*qty/1000);
   }
   assert.ok(Math.abs(context.powder({qty:4,singleWeight:650,isExperimental:true,includeShrinkageSpecimen:true}) - 2.826) < 1e-9);
+});
+
+const positionParent = qty => ({
+  id: 'w1', mixLot: 'MIX-261204-100-A', originalLot: 'MIX-261204-100',
+  productionLot: 'MIX-261204-100-A',
+  currentStep: 'step5', qty, type: '345 BL3', height: '25', orderId: 'order-1',
+  materials: [{ lot: 'POWDER-1', quantity: 10 }], details: 'Prior production history',
+  heatTreatmentHistory: [{ furnaceId: '2', completedAt: '2026-12-01 10:00:00' }],
+  shrinkageHistory: [{ shrinkageRate: '20.00', completedAt: '2026-12-02 09:00:00' }],
+  packLot: 'F261201001', packLotCreatedAt: '2026-12-01 10:00:00',
+  labelPrintedAt: '2026-12-02 10:00:00', labelPrintedPackLot: 'F261201001',
+  labelPrintHistory: [{ jobId: 'previous-print', lotNumber: 'F261201001' }],
+});
+const positionLoad = (entries, flagged = true) => ({
+  ...baseFurnace(),
+  slotData: Object.fromEntries(entries.map(([slotId, qty, separate = flagged]) => [slotId, {
+    wipId: 'w1', mixLot: 'MIX-261204-100-A', type: '345 BL3', height: '25', qty,
+    ...(separate ? { separateHeatLot: true } : {}),
+  }])),
+});
+const resultingWips = data => Object.entries(data).filter(([key]) => key.startsWith('wipList/'))
+  .map(([key, value]) => ({ documentId: key.slice('wipList/'.length), ...value }));
+
+function assertSplitLineage(child, parent) {
+  assert.equal(child.currentStep, 'step5_shrink');
+  assert.equal(child.originalLot, child.heatPositionLot ? child.mixLot : parent.originalLot);
+  assert.equal(child.productionLot, child.heatPositionLot ? child.mixLot : parent.productionLot);
+  if (child.heatPositionLot) {
+    assert.equal(child.heatPositionLot.sourceMixLot, parent.mixLot);
+    assert.ok(child.details.includes(parent.mixLot));
+  }
+  assert.equal(child.orderId, parent.orderId);
+  assert.deepEqual(child.materials, parent.materials);
+  assert.deepEqual(child.shrinkageHistory, parent.shrinkageHistory);
+  assert.deepEqual(child.heatTreatmentHistory.slice(0, -1), parent.heatTreatmentHistory);
+  assert.ok(child.details.startsWith(parent.details));
+  assert.equal(child.packLot, undefined);
+  assert.equal(child.labelPrintedAt, undefined);
+  assert.equal(child.labelPrintedPackLot, undefined);
+  assert.equal(child.labelPrintHistory, undefined);
+  assert.equal(child.packagingLotLineage.at(-1).sourceWipId, 'w1');
+  assert.equal(child.packagingLotLineage.at(-1).packLot, parent.packLot);
+  assert.deepEqual(child.packagingLotLineage.at(-1).labelPrintHistory, parent.labelPrintHistory);
+}
+
+for (const fid of ['1', '2']) test(`furnace ${fid} keeps all four marked edge positions as independent LOTs with conserved lineage`, async () => {
+  const entries = [['L1', 4], ['R1', 6], ['L6', 7], ['R6', 3]];
+  const parent = positionParent(20), live = positionLoad(entries);
+  const h = setup({ fid, live, wip: parent });
+  await h.complete();
+  assert.equal(h.alerts.at(-1).type, 'success');
+  const data = h.data(), children = resultingWips(data), desk = data['equipment/shrinkDesks'][fid];
+  assert.equal(children.length, 4);
+  assert.equal(new Set(children.map(child => child.documentId)).size, 4);
+  assert.equal(children.reduce((sum, child) => sum + child.qty, 0), parent.qty);
+  assert.ok(children.some(child => child.documentId === 'w1'), 'One position reuses the original reference');
+  assert.equal(new Set(Object.values(desk.slotData).map(slot => slot.wipId)).size, 4);
+  assert.deepEqual(data['equipment/furnaces'][h.otherFid], h.otherFurnace);
+  assert.deepEqual(data['equipment/furnaces'][fid].slotData, {});
+  for (const [slotId, qty] of entries) {
+    const child = children.find(value => value.mixLot === `${parent.mixLot}-H${fid}-${slotId}`);
+    assert.ok(child, `${fid}/${slotId} has a separate named LOT`);
+    assert.equal(child.id, child.documentId);
+    assert.equal(child.qty, qty);
+    assert.deepEqual(child.heatPositionLot, {
+      sourceMixLot: parent.mixLot, sourceWipId: 'w1', furnaceId: fid, slotId,
+    });
+    assert.deepEqual(child.furnaceSlots.map(slot => [String(slot.furnaceId), slot.slotId, slot.qty]), [[fid, slotId, qty]]);
+    assert.deepEqual(child.heatTreatmentHistory.at(-1).slots, child.furnaceSlots);
+    assertSplitLineage(child, parent);
+    assert.equal(desk.slotData[slotId].wipId, child.documentId);
+    assert.equal(desk.slotData[slotId].mixLot, child.mixLot);
+    assert.equal(desk.slotData[slotId].qty, qty);
+    assert.equal(desk.slotData[slotId].furnaceSlotId, slotId);
+    const log = h.logs.find(args => args[1].id === child.documentId);
+    assert.ok(log, 'Each committed child produces its own process log');
+    assert.equal(log[1].mixLot, child.mixLot);
+    assert.equal(log[1].qty, qty);
+  }
+  assert.equal(h.logs.length, 4);
+  await h.complete();
+  assert.equal(h.commits(), 1);
+  assert.equal(h.logs.length, 4);
+  assert.deepEqual(h.data(), data, 'Repeated completion cannot create additional children');
+});
+
+test('marked edge positions stay separate while ordinary positions retain the original WIP and MIX', async () => {
+  const parent = positionParent(20);
+  const live = positionLoad([['L1', 4], ['R1', 6], ['L2', 3, false], ['R2', 7, false]]);
+  const h = setup({ live, wip: parent });
+  await h.complete();
+  assert.equal(h.alerts.at(-1).type, 'success');
+  const data = h.data(), children = resultingWips(data), regular = data['wipList/w1'];
+  assert.equal(children.length, 3);
+  assert.equal(regular.mixLot, parent.mixLot);
+  assert.equal(regular.qty, 10);
+  assert.equal(regular.heatPositionLot, undefined);
+  assert.deepEqual(regular.furnaceSlots.map(slot => slot.slotId).sort(), ['L2', 'R2']);
+  assert.equal(data['equipment/shrinkDesks'][1].slotData.L2.wipId, 'w1');
+  assert.equal(data['equipment/shrinkDesks'][1].slotData.R2.wipId, 'w1');
+  for (const slotId of ['L1', 'R1']) {
+    const slot = data['equipment/shrinkDesks'][1].slotData[slotId];
+    assert.notEqual(slot.wipId, 'w1');
+    assert.equal(data[`wipList/${slot.wipId}`].mixLot, `${parent.mixLot}-H1-${slotId}`);
+  }
+  children.forEach(child => assertSplitLineage(child, parent));
+  assert.equal(children.reduce((sum, child) => sum + child.qty, 0), 20);
+  assert.equal(h.logs.length, 3);
+});
+
+test('legacy edge slots without the new flag retain one original LOT and issued packaging identity', async () => {
+  const parent = positionParent(10), live = positionLoad([['L1', 4], ['R1', 6]], false);
+  const h = setup({ live, wip: parent });
+  await h.complete();
+  assert.equal(h.alerts.at(-1).type, 'success');
+  const data = h.data(), children = resultingWips(data);
+  assert.equal(children.length, 1);
+  assert.equal(children[0].documentId, 'w1');
+  assert.equal(children[0].mixLot, parent.mixLot);
+  assert.equal(children[0].qty, 10);
+  assert.equal(children[0].heatPositionLot, undefined);
+  assert.equal(children[0].packLot, parent.packLot);
+  assert.deepEqual(children[0].labelPrintHistory, parent.labelPrintHistory);
+  assert.deepEqual(children[0].furnaceSlots.map(slot => slot.slotId).sort(), ['L1', 'R1']);
+  assert.equal(h.logs.length, 1);
+});
+
+for (const [fid, entries] of [['1', [['L2', 4], ['R2', 6]]], ['lab', [['SINGLE', 10]]]]) {
+  test(`separate flag does not alter unsupported positions in ${fid}`, async () => {
+    const parent = positionParent(10), h = setup({ fid, live: positionLoad(entries), wip: parent });
+    await h.complete();
+    assert.equal(h.alerts.at(-1).type, 'success');
+    const children = resultingWips(h.data());
+    assert.equal(children.length, 1);
+    assert.equal(children[0].documentId, 'w1');
+    assert.equal(children[0].mixLot, parent.mixLot);
+    assert.equal(children[0].heatPositionLot, undefined);
+    assert.equal(children[0].packLot, parent.packLot);
+    assert.equal(h.logs.length, 1);
+  });
+}
+
+test('marked positions still reject incomplete allocation without changing source WIP, equipment or histories', async () => {
+  const h = setup({ live: positionLoad([['L1', 4], ['R1', 6]]), wip: positionParent(20) });
+  const before = h.data();
+  await h.complete();
+  assert.equal(h.alerts.at(-1).type, 'error');
+  assert.equal(h.commits(), 0);
+  assert.deepEqual(h.data(), before);
+  assert.equal(h.logs.length, 0);
+});
+
+test('marked positions reject a changed source MIX before any child or log is created', async () => {
+  const h = setup({ live: positionLoad([['L1', 4], ['R1', 6]]),
+    wip: { ...positionParent(10), mixLot: 'MIX-261204-CHANGED' } });
+  const before = h.data();
+  await h.complete();
+  assert.equal(h.alerts.at(-1).type, 'error');
+  assert.equal(h.commits(), 0);
+  assert.deepEqual(h.data(), before);
+  assert.equal(h.logs.length, 0);
+});
+
+test('failed position split is atomic and never sends child logs', async () => {
+  const h = setup({ live: positionLoad([['L1', 4], ['R1', 6]]), wip: positionParent(10), failCommit: true });
+  const before = h.data();
+  await h.complete();
+  assert.equal(h.alerts.at(-1).type, 'error');
+  assert.equal(h.commits(), 0);
+  assert.deepEqual(h.data(), before);
+  assert.equal(h.logs.length, 0);
+});
+
+test('retried position split emits only committed children and preserves existing active and queued measurements', async () => {
+  const active = { batchId: 'active', step: 2, slotData: { L2: { wipId: 'older', qty: 2 } },
+    queue: [{ batchId: 'waiting', step: 1, slotData: { R2: { wipId: 'queued', qty: 3 } } }] };
+  const h = setup({ live: positionLoad([['L1', 4], ['R1', 6]]), wip: positionParent(10), desks: { 1: active }, retryOnce: true });
+  await h.complete();
+  assert.equal(h.alerts.at(-1).type, 'success');
+  const data = h.data(), children = resultingWips(data), desk = data['equipment/shrinkDesks'][1];
+  assert.equal(h.commits(), 1);
+  assert.equal(children.length, 2);
+  assert.equal(h.logs.length, 2);
+  assert.deepEqual(h.logs.map(args => args[1].id).sort(), children.map(child => child.documentId).sort());
+  assert.deepEqual(desk.slotData, active.slotData);
+  assert.equal(desk.batchId, active.batchId);
+  assert.deepEqual(desk.queue[0], active.queue[0]);
+  assert.equal(desk.queue.length, 2);
+  const nextSlots = Object.values(desk.queue[1].slotData);
+  assert.deepEqual(nextSlots.map(slot => slot.wipId).sort(), children.map(child => child.documentId).sort());
+  assert.equal(nextSlots.reduce((sum, slot) => sum + slot.qty, 0), 10);
+});
+
+function assignmentScreen(fid, slotId) {
+  const original = positionParent(10);
+  let live = { [fid]: { isHeating: false, operator: 'operator', slotData: {} },
+    other: { keep: 'unrelated equipment data' } };
+  const alerts = [];
+  let writes = 0;
+  const context = vm.createContext({
+    selectedWipId: 'w1', wipList: [original], furnaces: clone(live), promptData: {},
+    getRemainingQty: () => 10, getFirestore: () => ({}),
+    getDocRef: (collection, id) => `${collection}/${id}`,
+    setAlertModal: value => alerts.push(value),
+    setPromptData: value => { context.promptData = value; },
+    updateSlotData: async (id, slotData) => { live = { ...live, [id]: { ...live[id], slotData } }; writes++; },
+    runTransaction: async (_db, callback) => {
+      const pending = [];
+      const result = await callback({
+        get: async ref => {
+          assert.equal(pending.length, 0);
+          const value = ref === 'equipment/furnaces' ? live : original;
+          return { exists: () => true, data: () => clone(value) };
+        },
+        set: (ref, value) => { assert.equal(ref, 'equipment/furnaces'); pending.push(clone(value)); },
+      });
+      for (const value of pending) { live = value; writes++; }
+      return result;
+    },
+  });
+  const handlers = section('  const handleSlotClick =', '  const handleRemoveSlot =');
+  vm.runInContext(stateCode + '\n' + handlers + '\nthis.selectSlot = handleSlotClick; this.confirm = confirmPrompt;', context);
+  return { select: () => context.selectSlot(fid, slotId), confirm: () => context.confirm(),
+    prompt: () => clone(context.promptData), data: () => clone(live), writes: () => writes,
+    occupy: () => { live[fid].slotData[slotId] = { wipId: 'concurrent', mixLot: 'KEEP', qty: 5 }; },
+    changeSelection: () => { context.selectedWipId = 'different-selection'; }, alerts };
+}
+
+for (const fid of ['1', '2']) for (const slotId of ['L1', 'R1', 'L6', 'R6']) {
+  test(`new ${fid}/${slotId} assignment previews its separate LOT and marks only the selected slot`, async () => {
+    const h = assignmentScreen(fid, slotId);
+    h.select();
+    const prompt = h.prompt();
+    assert.equal(prompt.isOpen, true);
+    assert.equal(prompt.wipId, 'w1');
+    assert.equal(prompt.heatMixLot, `MIX-261204-100-A-H${fid}-${slotId}`);
+    assert.equal(h.writes(), 0, 'Opening the assignment prompt does not save anything');
+    h.changeSelection();
+    await h.confirm();
+    const data = h.data();
+    assert.equal(h.writes(), 1);
+    assert.equal(data[fid].slotData[slotId].separateHeatLot, true);
+    assert.equal(data[fid].slotData[slotId].mixLot, 'MIX-261204-100-A');
+    assert.equal(data[fid].slotData[slotId].wipId, 'w1', 'Confirmation uses the WIP fixed in the prompt');
+    assert.equal(data[fid].slotData[slotId].qty, 10);
+    assert.deepEqual(Object.keys(data[fid].slotData), [slotId]);
+    assert.deepEqual(data.other, { keep: 'unrelated equipment data' });
+    assert.equal(h.prompt().isOpen, false);
+  });
+}
+
+test('ordinary position assignment keeps its current LOT and does not opt into separate completion', async () => {
+  const h = assignmentScreen('1', 'L2');
+  h.select();
+  assert.equal(h.prompt().heatMixLot, '');
+  await h.confirm();
+  assert.equal(h.writes(), 1);
+  assert.equal(h.data()[1].slotData.L2.separateHeatLot, undefined);
+  assert.equal(h.data()[1].slotData.L2.mixLot, 'MIX-261204-100-A');
+});
+
+test('edge assignment refuses a concurrent occupied slot without overwriting it', async () => {
+  const h = assignmentScreen('1', 'L1');
+  h.select();
+  h.occupy();
+  const before = h.data();
+  await h.confirm();
+  assert.equal(h.writes(), 0);
+  assert.equal(h.alerts.at(-1).type, 'error');
+  assert.deepEqual(h.data(), before);
 });
