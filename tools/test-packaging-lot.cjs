@@ -486,6 +486,7 @@ test("F opt-in uses KST issuance day and old F counter across SKUs, not (11)", a
   assert.deepEqual(jobs.map(j => j.mfgDate).sort(), ["2026-10-14", "2026-10-15"]);
   assert.equal(db.read(day).lastSeq, 16);
   assert.ok(jobs.every(j => j.lotNumberLine1 === j.lotNumber && j.lotNumberLine2 === ""));
+  assert.ok(jobs.every(j => j.udiPiType === "10" && j.udiPiValue === j.lotNumber));
 });
 
 test("F opt-in preserves both already-issued schemes and a new F reprint even with opt-in off", async () => {
@@ -495,6 +496,7 @@ test("F opt-in preserves both already-issued schemes and a new F reprint even wi
   await screen(db, "C", { now: "2026-10-17 11:00:00" }).print();
   assert.deepEqual(db.entries("print-queue/").map(([, job]) => job.lotNumber),
     ["26101425TUS501", "F260914018", "F261016001", "F261016001"]);
+  assert.deepEqual(db.entries("print-queue/").map(([, job]) => job.udiPiType ?? null), [null, null, "10", "10"]);
   assert.equal(db.entries("systemCounters/").length, 1);
 });
 
