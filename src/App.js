@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useRef } from "react";
 import { getLabelManufacturingDate, confirmLabelManufacturingDate, manufacturingDateSourceLabel } from "./labelManufacturingDate";
 import { FULLY_DEFECTIVE_STEP, isFullyDefectiveClosed, canCloseFullyDefective, hasActiveEquipmentReference } from "./fullyDefectiveClosure";
-import { preparePackagingLot, assertPackagingLotMatchesLabel, splitPackagingIdentity, inspectPackagingLotIdentity, packagingLotLabelLines } from "./packagingLot";
+import { preparePackagingLot, assertPackagingLotMatchesLabel, splitPackagingIdentity, inspectPackagingLotIdentity, packagingLotLabelLines, F_PACKAGING_LOT_FORMAT, makeFLotTestCsv } from "./packagingLot";
 import { initializeApp } from "firebase/app";
 import { getAuth, onAuthStateChanged, signInAnonymously } from "firebase/auth";
 import { getFirestore, collection, doc, setDoc, deleteDoc, onSnapshot, runTransaction, serverTimestamp, addDoc } from "firebase/firestore";
@@ -5850,7 +5850,12 @@ const curTime = getKST();
           ? `\n[${now}] [라벨 제조일 확인] ${dateConfirmation.date} | 근거:${dateConfirmation.reason} | 담당:${dateConfirmation.confirmedBy}` : "";
         const assignment = await preparePackagingLot({ transaction: tx, getDocRef, wip: live, manufacturingDate: manufacturedDate, now });
         const assignedLot = assignment.lot;
-        const requestPayload = { ...payload, lotNumber: assignedLot, ...packagingLotLabelLines(assignedLot) };
+        const assignedFormat = assignment.wipUpdate.packLotFormat || live.packLotFormat;
+        // Requested PI is not evidence that the box has been printed or scanned.
+        // Historic F strings alone do not opt a product into the new UDI format.
+        const requestedPi = assignedFormat === F_PACKAGING_LOT_FORMAT
+          ? { udiPiType: "10", udiPiValue: assignedLot } : {};
+        const requestPayload = { ...payload, lotNumber: assignedLot, ...packagingLotLabelLines(assignedLot), ...requestedPi };
         // Queue and print record commit together; a retry never adds an extra job.
         if (assignment.counter) tx.set(assignment.counter.ref, assignment.counter.data, { merge: true });
         tx.set(queueRef, requestPayload);
@@ -5863,7 +5868,7 @@ const curTime = getKST();
           labelPrintedMfgDate: manufacturedDate, labelPrintedMfgDateSource: dateInfo.source,
           ...(dateConfirmation ? {labelManufacturingDateConfirmation:dateConfirmation} : {}),
           labelPrintCount: (Number(live.labelPrintCount) || 0) + 1,
-          labelPrintHistory: [...(live.labelPrintHistory || []), {jobId:queueRef.id,quantity:finalQty,defectQty,requestedAt:now,isExperimental:experimental,shrinkage,lotNumber:assignedLot,sourceLot:live.mixLot,sku:productSKU,mfgDate:manufacturedDate,mfgDateSource:dateInfo.source}],
+          labelPrintHistory: [...(live.labelPrintHistory || []), {jobId:queueRef.id,quantity:finalQty,defectQty,requestedAt:now,isExperimental:experimental,shrinkage,lotNumber:assignedLot,sourceLot:live.mixLot,sku:productSKU,mfgDate:manufacturedDate,mfgDateSource:dateInfo.source,...requestedPi}],
           details: `${live.details || ""}${confirmationNote}${assignment.counter ? `\n[${now}] [포장LOT확정] ${assignedLot} | 제조일:${manufacturedDate}` : ""}\n[${now}] [라벨출력 요청] ${experimental ? "실험용 / TEST | " : ""}${finalQty}장 · 제품 1개당 1장 | 포장LOT:${assignedLot} | 수축률:${shrinkage} | 제조일:${manufacturedDate} (${manufacturingDateSourceLabel(dateInfo.source)})`
         });
         return requestPayload;
@@ -5879,8 +5884,25 @@ const curTime = getKST();
     }
   };
 
+  const downloadFLotTest = series => {
+    const { lot, csv } = makeFLotTestCsv(getKST().slice(0, 10), series);
+    const url = URL.createObjectURL(new Blob([csv], { type: "text/csv;charset=utf-8" }));
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = `TEST_NOT_FOR_PRODUCTION_${lot}.csv`;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  };
+
   return (
     <div className="bg-white rounded-xl shadow-sm border border-slate-100 p-6">
+      <div className="mb-3 flex flex-wrap items-center gap-2 rounded border border-amber-200 bg-amber-50 p-2 text-sm">
+        <span>F LOT 시험용 · 실제 발급·인쇄 없음</span>
+        <button type="button" className="rounded border bg-white px-2 py-1" onClick={() => downloadFLotTest("234")}>2:34 시험 CSV</button>
+        <button type="button" className="rounded border bg-white px-2 py-1" onClick={() => downloadFLotTest("345")}>3:45 시험 CSV</button>
+      </div>
       <h3 className="text-lg font-bold mb-2">
         포장 및 라벨링
       </h3>
