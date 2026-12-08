@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useRef } from "react";
 import { getLabelManufacturingDate, confirmLabelManufacturingDate, manufacturingDateSourceLabel } from "./labelManufacturingDate";
 import { FULLY_DEFECTIVE_STEP, isFullyDefectiveClosed, canCloseFullyDefective, hasActiveEquipmentReference } from "./fullyDefectiveClosure";
-import { preparePackagingLot, assertPackagingLotMatchesLabel, splitPackagingIdentity, inspectPackagingLotIdentity, packagingLotLabelLines, F_PACKAGING_LOT_FORMAT } from "./packagingLot";
+import { preparePackagingLot, assertPackagingLotMatchesLabel, splitPackagingIdentity, inspectPackagingLotIdentity, packagingLotLabelLines, F_PACKAGING_LOT_FORMAT, makeFLotTestCsv } from "./packagingLot";
 import { initializeApp } from "firebase/app";
 import { getAuth, onAuthStateChanged, signInAnonymously } from "firebase/auth";
 import { getFirestore, collection, doc, setDoc, deleteDoc, onSnapshot, runTransaction, serverTimestamp, addDoc } from "firebase/firestore";
@@ -5884,8 +5884,25 @@ const curTime = getKST();
     }
   };
 
+  const downloadFLotTest = series => {
+    const { lot, csv } = makeFLotTestCsv(getKST().slice(0, 10), series);
+    const url = URL.createObjectURL(new Blob([csv], { type: "text/csv;charset=utf-8" }));
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = `TEST_NOT_FOR_PRODUCTION_${lot}.csv`;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  };
+
   return (
     <div className="bg-white rounded-xl shadow-sm border border-slate-100 p-6">
+      <div className="mb-3 flex flex-wrap items-center gap-2 rounded border border-amber-200 bg-amber-50 p-2 text-sm">
+        <span>F LOT 시험용 · 실제 발급·인쇄 없음</span>
+        <button type="button" className="rounded border bg-white px-2 py-1" onClick={() => downloadFLotTest("234")}>2:34 시험 CSV</button>
+        <button type="button" className="rounded border bg-white px-2 py-1" onClick={() => downloadFLotTest("345")}>3:45 시험 CSV</button>
+      </div>
       <h3 className="text-lg font-bold mb-2">
         포장 및 라벨링
       </h3>
