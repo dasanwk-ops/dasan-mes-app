@@ -62,11 +62,12 @@ function database(records = {}) {
   };
 }
 
-function screen(db, id, { form = {}, now = "2026-10-16 10:00:00" } = {}) {
+function screen(db, id, { form = {}, now = "2026-10-16 10:00:00", issueFLot = false } = {}) {
   const wip = db.read(`wipList/${id}`);
   const toasts = [], previews = [];
   const context = vm.createContext({
-    Date, console: { ...console, error: () => {} }, db, wipList: [wip], formData: { [id]: form }, printedStatus: {},
+    Date, process: { env: { REACT_APP_PACKAGING_F_LOT: String(issueFLot) } },
+    console: { ...console, error: () => {} }, db, wipList: [wip], formData: { [id]: form }, printedStatus: {},
     printingRef: { current: new Set() }, setPrinting: () => {}, setPrintedStatus: () => {},
     setLabelPreview: value => previews.push(clone(value)),
     ctx: { showToast: (message, type) => toasts.push({ message, type }) },
@@ -473,4 +474,65 @@ test("actual shipping handler carries new LOT through partial and full shipment"
     assert.equal(row.productionLot, fixture("A").mixLot);
   }
   assert.equal(db.read("systemCounters/packLot-US5-261014").lastSeq, 1);
+});
+
+test("F opt-in uses KST issuance day and old F counter across SKUs, not (11)", async () => {
+  const day = "systemCounters/packLot-261016";
+  const db = database({ "wipList/A": fixture("A"), "wipList/B": fixture("B", "30", "2026-10-15"),
+    [day]: { dateKey: "261016", lastSeq: 14 } });
+  await Promise.all(["A", "B"].map(id => screen(db, id, { issueFLot: true }).print()));
+  const jobs = db.entries("print-queue/").map(([, job]) => job);
+  assert.deepEqual(jobs.map(j => j.lotNumber).sort(), ["F261016015", "F261016016"]);
+  assert.deepEqual(jobs.map(j => j.mfgDate).sort(), ["2026-10-14", "2026-10-15"]);
+  assert.equal(db.read(day).lastSeq, 16);
+  assert.ok(jobs.every(j => j.lotNumberLine1 === j.lotNumber && j.lotNumberLine2 === ""));
+});
+
+test("F opt-in preserves both already-issued schemes and a new F reprint even with opt-in off", async () => {
+  const db = database({ "wipList/A": { ...fixture("A"), packLot: "26101425TUS501" },
+    "wipList/B": { ...fixture("B"), packLot: "F260914018" }, "wipList/C": fixture("C") });
+  for (const id of ["A", "B", "C"]) await screen(db, id, { issueFLot: true }).print();
+  await screen(db, "C", { now: "2026-10-17 11:00:00" }).print();
+  assert.deepEqual(db.entries("print-queue/").map(([, job]) => job.lotNumber),
+    ["26101425TUS501", "F260914018", "F261016001", "F261016001"]);
+  assert.equal(db.entries("systemCounters/").length, 1);
+});
+
+test("F counter refuses overflow or wrong date without requests or identity changes", async () => {
+  const day = "systemCounters/packLot-261016";
+  for (const record of [{ lastSeq: 999 }, { lastSeq: 3, dateKey: "261015" }, { lastSeq: "3" }]) {
+    const db = database({ "wipList/A": fixture("A"), [day]: record });
+    const h = screen(db, "A", { issueFLot: true });
+    await h.print();
+    assert.equal(h.toasts.at(-1).type, "error");
+    assert.equal(db.entries("print-queue/").length, 0);
+    assert.equal(db.read("wipList/A").packLot, undefined);
+    assert.deepEqual(db.read(day), record);
+  }
+});
+
+test("F opt-in never reuses the parent's F after a physical split", async () => {
+  const db = database({ "wipList/P": fixture("P") });
+  const source = screen(db, "P", { issueFLot: true });
+  await source.print();
+  const child = source.split(db.read("wipList/P"));
+  db.write("wipList/C", { ...child, id: "C", mixLot: "MIX-261010-123-C" });
+  await screen(db, "C", { issueFLot: true }).print();
+  assert.equal(db.read("wipList/C").packLot, "F261016002");
+  assert.equal(db.read("wipList/C").packagingLotLineage[0].packLot, "F261016001");
+});
+
+test("F opt-in leaves experimental lots on their present path", async () => {
+  const db = database({ "wipList/A": { ...fixture("A"), isExperimental: true } });
+  await screen(db, "A", { issueFLot: true }).print();
+  assert.equal(db.read("wipList/A").packLot, "26101425TUS501");
+  assert.equal(db.read("systemCounters/packLot-261016"), undefined);
+});
+
+test("two simultaneous first F requests on one WIP consume just one number", async () => {
+  const db = database({ "wipList/A": fixture("A") });
+  await Promise.all([screen(db, "A", { issueFLot: true }).print(), screen(db, "A", { issueFLot: true }).print()]);
+  assert.equal(db.read("systemCounters/packLot-261016").lastSeq, 1);
+  assert.equal(db.read("wipList/A").packLot, "F261016001");
+  assert.equal(db.entries("print-queue/").length, 1);
 });
