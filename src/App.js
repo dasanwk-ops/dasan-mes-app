@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useRef } from "react";
 import { getLabelManufacturingDate, confirmLabelManufacturingDate, manufacturingDateSourceLabel } from "./labelManufacturingDate";
 import { FULLY_DEFECTIVE_STEP, isFullyDefectiveClosed, canCloseFullyDefective, hasActiveEquipmentReference } from "./fullyDefectiveClosure";
-import { preparePackagingLot, assertPackagingLotMatchesLabel, splitPackagingIdentity, inspectPackagingLotIdentity, packagingLotLabelLines, F_PACKAGING_LOT_FORMAT, makeFLotTestCsv } from "./packagingLot";
+import { preparePackagingLot, prepareDryHandoffLot, DRY_HANDOFF_MFG_BASIS, assertPackagingLotMatchesLabel, splitPackagingIdentity, inspectPackagingLotIdentity, packagingLotLabelLines, F_PACKAGING_LOT_FORMAT, makeFLotTestCsv } from "./packagingLot";
 import { initializeApp } from "firebase/app";
 import { getAuth, onAuthStateChanged, signInAnonymously } from "firebase/auth";
 import { getFirestore, collection, doc, setDoc, deleteDoc, onSnapshot, runTransaction, serverTimestamp, addDoc } from "firebase/firestore";
@@ -5453,11 +5453,11 @@ function Step7Drying({ wipList, dryingRoom: room, ctx }) {
     if (!Number.isInteger(def) || def < 0 || remainQty < 0) return ctx.showToast("불량 수량은 현재 수량 이내의 정수로 입력해주세요.", "error");
     const defStr = def > 0 ? ` [불량 ${def}개: ${cData.reason || "사유미상"}]` : "";
     const memoStr = cData.specialNote ? ` [메모: ${cData.specialNote}]` : "";
-    const recordDetails = `[${getKST()}] [건조] 온도:${room?.temp || 60}°C | 습도:${room?.humidity || 20}% | 담당:${room?.operator || "미상"}${defStr}${memoStr}`;
+    const now = getKST();
+    const recordDetails = `[${now}] [건조] 온도:${room?.temp || 60}°C | 습도:${room?.humidity || 20}% | 담당:${room?.operator || "미상"}${defStr}${memoStr}`;
 
     try {
-      // LOT issuance remains with the first label request. Commit the process
-      // transfer and this lot's input cleanup together, preserving other lots.
+      // Commit the counter, final LOT, manufacturing date and transfer together.
       const completed = await runTransaction(db, async transaction => {
         const wipRef = getDocRef("wipList", targetId);
         const roomRef = getDocRef("equipment", "dryingRoom");
@@ -5475,7 +5475,13 @@ function Step7Drying({ wipList, dryingRoom: room, ctx }) {
           throw new Error("건조 조건 또는 완료 입력이 변경되었습니다. 최신 내용을 확인한 뒤 다시 완료해주세요.");
         }
         if (!liveRoom.operator) throw new Error("건조실 담당자를 입력하세요.");
-        const update = { qty: remainQty, currentStep: "step8", details: `${live.details || ""}\n${recordDetails}` };
+        const assignment = await prepareDryHandoffLot({ transaction, getDocRef, wip: live, remainQty, now });
+        const issueDetails = assignment
+          ? `\n[${now}] [제조완료·포장이관] ${assignment.lot} | 제조일:${assignment.wipUpdate.packLotManufacturingDate}`
+          : "";
+        const update = { qty: remainQty, currentStep: "step8", ...assignment?.wipUpdate,
+          details: `${live.details || ""}\n${recordDetails}${issueDetails}` };
+        if (assignment?.counter) transaction.set(assignment.counter.ref, assignment.counter.data, { merge: true });
         const remainingData = { ...(liveRoom.completionData || {}) };
         delete remainingData[targetId];
         transaction.update(wipRef, update);
@@ -5811,6 +5817,9 @@ const curTime = getKST();
       const now = getKST();
       const today = now.slice(0, 10);
       let dateInfo = getLabelManufacturingDate(wip, today);
+      if (!dateInfo && wip.packLotManufacturingDateBasis === DRY_HANDOFF_MFG_BASIS) {
+        throw new Error("건조 완료·포장 이관 때 확정된 제조일과 LOT 기록을 확인해주세요.");
+      }
       const dateConfirmation = dateInfo ? null : confirmLabelManufacturingDate(data, now);
       if (dateConfirmation) dateInfo = {date:dateConfirmation.date,source:"confirmed"};
       const manufacturedDate = dateInfo.date;
@@ -5843,6 +5852,9 @@ const curTime = getKST();
           throw new Error("출력 전에 로트 수량 또는 제품 조건이 변경되었습니다. 최신 상태를 확인하세요.");
         }
         const liveDate = getLabelManufacturingDate({...live,id:wipId}, today);
+        if (dateConfirmation && live.packLotManufacturingDateBasis === DRY_HANDOFF_MFG_BASIS) {
+          throw new Error("건조 완료·포장 이관 때 확정된 제조일과 LOT 기록을 확인해주세요.");
+        }
         if (dateConfirmation ? liveDate !== null : liveDate?.date !== dateInfo.date || liveDate?.source !== dateInfo.source) {
           throw new Error("출력 전에 제조일 기록이 변경되었습니다. 최신 제조일을 확인한 뒤 다시 출력해주세요.");
         }
@@ -5908,9 +5920,10 @@ const curTime = getKST();
       </h3>
 
       <p className="text-sm text-slate-500 mb-6">
-        새 포장·라벨 LOT는 제조일(열처리 완료일) + 높이 + US5 + 당일 순번으로,
-        제조일을 확인한 최초 라벨 출력 요청 때 확정됩니다.
-        높이와 관계없이 같은 제조일의 순번을 공유하며, 재출력·완제품·출고에서도 같은 번호를 사용합니다.
+        {process.env.REACT_APP_PACKAGING_F_LOT === "true"
+          ? "신규 2:34·3:45 일반 제품은 건조 완료로 포장에 이관할 때 제조일과 F LOT를 함께 확정합니다. 기존 포장 대기품과 실험용은 종전 기준을 사용합니다."
+          : "기존 포장·라벨 LOT는 라벨 제조일을 확인한 최초 출력 요청 때 확정됩니다."}
+        {" "}재출력·포장완료·출고 때 기존 번호를 유지합니다.
       </p>
 
       {labelPreview && <div data-testid="label-preview" className="mb-6 rounded-xl border-2 border-indigo-200 bg-slate-50 p-4">
@@ -6029,7 +6042,7 @@ const curTime = getKST();
                         {wip.isExperimental && <span className="mt-1 text-xs font-black text-amber-800">실험용 / TEST</span>}
                         {labelDate ? <div className="mt-2 text-xs text-slate-600">제조일: {labelDate.date}<br /><span className="text-[10px]">{manufacturingDateSourceLabel(labelDate.source)}</span></div> :
                           <div className="mt-2 rounded-lg border border-amber-300 bg-amber-50 p-2 space-y-2 max-w-xs">
-                            <p className="text-xs font-bold text-amber-900">열처리 기록이 없어 실제 완료일 확인이 필요합니다.</p>
+                            <p className="text-xs font-bold text-amber-900">{wip.packLotManufacturingDateBasis === DRY_HANDOFF_MFG_BASIS ? "이관 시 확정된 제조일 기록을 확인해주세요." : "기존 제조일 기록이 없어 실제 완료일 확인이 필요합니다."}</p>
                             <label className="block text-xs">라벨 제조일<input aria-label={`${packLot} 라벨 제조일`} type="date" max={getKST().slice(0,10)} value={data.labelMfgDate || ""} onChange={e=>handleDataChange(wip.id,"labelMfgDate",e.target.value)} className="mt-1 block w-full border rounded p-1.5 bg-white" /></label>
                             <input aria-label={`${packLot} 제조일 확인 근거`} type="text" placeholder="확인 근거 (작업일지 등)" value={data.labelMfgReason || ""} onChange={e=>handleDataChange(wip.id,"labelMfgReason",e.target.value)} className="w-full border rounded p-1.5 text-xs bg-white" />
                             <p className="text-[10px] text-amber-900">담당 작업자 입력 후 출력하면 확인 이력이 함께 저장됩니다.</p>

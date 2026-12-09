@@ -1,5 +1,5 @@
-// Label-only date resolution. Never invent heat-treatment records or use a LOT's
-// creation/packaging date as its manufacturing date.
+// Only an explicitly recorded manufacturing handoff can supersede legacy heat/label evidence.
+// Never infer a manufacturing date from generic packaging, print or LOT timestamps.
 export const normalizeManufacturingDate = value => {
   if (value && typeof value === "object") {
     if (typeof value.toDate === "function") return normalizeManufacturingDate(value.toDate());
@@ -22,6 +22,15 @@ export const normalizeManufacturingDate = value => {
 };
 
 export const getLabelManufacturingDate = (wip, today) => {
+  if (wip?.packLotManufacturingDateBasis === "drying_to_packaging") {
+    const date = wip.packLotManufacturingDate;
+    if (date !== normalizeManufacturingDate(date) || !date || date > today ||
+        date !== wip.packLotIssueDate || date !== normalizeManufacturingDate(wip.packLotCreatedAt) ||
+        !wip.packLot || wip.packLotFormat !== "issued-date-F-series-seq2") {
+      return null;
+    }
+    return {date, source:"drying_to_packaging"};
+  }
   const candidates = [];
   const add = (value, source) => {
     const date = normalizeManufacturingDate(value);
@@ -61,6 +70,6 @@ export const confirmLabelManufacturingDate = (fields, now) => {
 };
 
 export const manufacturingDateSourceLabel = source => ({
-  heat_history:"열처리 이력", heat_completed_at:"열처리 완료 기록", heat_slot:"열처리 배치 기록",
+  drying_to_packaging:"건조 완료 · 포장 이관", heat_history:"열처리 이력", heat_completed_at:"열처리 완료 기록", heat_slot:"열처리 배치 기록",
   process_history:"기존 공정 이력", confirmed:"담당자 확인", approved_legacy:"기존 승인 제조일"
 }[source] || "확인 필요");

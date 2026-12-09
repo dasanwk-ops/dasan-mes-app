@@ -1,6 +1,7 @@
 // The printed/finished-goods LOT. Internal MIX identifiers remain trace links.
 export const PACKAGING_LOT_FORMAT = "manufacturing-date-height-US5-seq2";
 export const F_PACKAGING_LOT_FORMAT = "issued-date-F-series-seq2";
+export const DRY_HANDOFF_MFG_BASIS = "drying_to_packaging";
 
 export const fLotSeriesPrefix = type => {
   const series = /^(234|345)(?:\s|$)/.exec(String(type ?? "").trim())?.[1];
@@ -115,7 +116,7 @@ export const assertPackagingLotMatchesLabel = (wip, manufacturingDate) => {
 };
 
 // Reads only: callers can finish every transaction read before any writes.
-// Counter, WIP and print job are then committed as one atomic operation.
+// The caller commits the allocation with its WIP transition or legacy print job.
 export const preparePackagingLot = async ({ transaction, getDocRef, wip, manufacturingDate, now }) => {
   assertPackagingLotMatchesLabel(wip, manufacturingDate);
   const existing = inspectPackagingLotIdentity(wip).lot;
@@ -170,6 +171,18 @@ export const preparePackagingLot = async ({ transaction, getDocRef, wip, manufac
     counter: { ref: counterRef, data: { dateKey, manufacturingDate, factoryCode: "5", discCode: "US",
       lastSeq: sequence, updatedAt: now } }
   };
+};
+
+// Only this recorded transition adopts the new rule. Do not backfill existing
+// step8 inventory, a previously issued LOT, a label request, or experimental stock.
+export const prepareDryHandoffLot = async ({ transaction, getDocRef, wip, remainQty, now }) => {
+  const identity = inspectPackagingLotIdentity(wip);
+  if (process.env.REACT_APP_PACKAGING_F_LOT !== "true" || wip.isExperimental === true ||
+      !/^(234|345)(?:\s|$)/.test(String(wip.type ?? "").trim()) ||
+      remainQty <= 0 || identity.hasPriorIdentity) return null;
+  const manufacturingDate = now.slice(0, 10);
+  const assignment = await preparePackagingLot({ transaction, getDocRef, wip, manufacturingDate, now });
+  return { ...assignment, wipUpdate: { ...assignment.wipUpdate, packLotManufacturingDateBasis: DRY_HANDOFF_MFG_BASIS } };
 };
 
 // A physically split child must not inherit its parent's printed LOT or print approval.

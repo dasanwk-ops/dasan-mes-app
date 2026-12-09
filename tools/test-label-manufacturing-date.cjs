@@ -94,3 +94,32 @@ test('normal structured records and measured/experimental fields continue throug
  const w={...base(),heatTreatmentHistory:[{completedAt:'2026-09-22 18:00:00'}]};const h=setup({wip:w});await h.print();assert.equal(h.jobs[0].mfgDate,'2026-09-22');assert.deepEqual(h.record().heatTreatmentHistory,w.heatTreatmentHistory);
  const ex=setup({wip:{...w,isExperimental:true,shrinkageStatus:'not_measured',shrinkageRate:null}});await ex.print();assert.equal(ex.jobs[0].shrinkage,'미측정');assert.equal(ex.jobs[0].mfgDate,'2026-09-22');
 });
+
+const handedOff = () => ({
+ ...base(), packLot:"F260926301", packLotFormat:"issued-date-F-series-seq2",
+ packLotIssueDate:"2026-09-26", packLotSequence:1, packLotCreatedAt:"2026-09-26 23:55:00",
+ packLotManufacturingDate:"2026-09-26", packLotManufacturingDateBasis:"drying_to_packaging",
+ heatTreatmentHistory:[{completedAt:"2026-09-19 21:00:00"}]
+});
+test("handoff date wins over heat and stays unchanged across later first print and reprint",async()=>{
+ const wip=handedOff();
+ assert.deepEqual(resolve(wip),{date:"2026-09-26",source:"drying_to_packaging"});
+ const first=setup({wip}); await first.print();
+ assert.equal(first.jobs.length,1);
+ assert.equal(first.jobs[0].lotNumber,wip.packLot);
+ assert.equal(first.jobs[0].udiPiType,"10");
+ assert.equal(first.jobs[0].mfgDate,"2026-09-26");
+ assert.deepEqual(first.record().heatTreatmentHistory,wip.heatTreatmentHistory);
+ const later=setup({wip:first.record()}); await later.print();
+ assert.equal(later.jobs[0].mfgDate,"2026-09-26");
+ assert.equal(later.jobs[0].lotNumber,wip.packLot);
+});
+test("a corrupted handoff must not fall back to heat or manual replacement",async()=>{
+ const wip={...handedOff(),packLotIssueDate:"2026-09-25"};
+ assert.equal(resolve(wip),null);
+ const form={labelMfgDate:"2026-09-26",labelMfgReason:"generic",operator:"op"};
+ for (const fixture of [{wip,form},{wip:base(),live:{...wip,packLot:base().packLot},form}]){
+    const h=setup(fixture); await h.print();
+    assert.deepEqual(h.record(),h.before); assert.equal(h.jobs.length,0);
+ }
+});
