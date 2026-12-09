@@ -15,6 +15,7 @@ const handlerBlock = (component, firstHandler) => {
 };
 const inspectionHandlers = handlerBlock("Step6Inspection", "moveNext");
 const dryingHandlers = handlerBlock("Step7Drying", "handleRoomConfig");
+const lotHelper = fs.readFileSync(path.join(__dirname, "../src/packagingLot.js"), "utf8").replaceAll("export const ", "const ");
 const clone = value => value === undefined ? undefined : JSON.parse(JSON.stringify(value));
 const reference = (collection, id) => ({ path: `${collection}/${id}`, id });
 const object = value => value && typeof value === "object" && !Array.isArray(value);
@@ -97,19 +98,19 @@ const records = (stage, wipExtra = {}, roomExtra = {}) => ({
 });
 const defaultForm = { operator: "검수담당", defects: "2", defectReason: "외관", preMachiningOuterDia: "100.2", prodH: "25" };
 
-function screen(db, { form = defaultForm, list, roomSnapshot } = {}) {
+function screen(db, { form = defaultForm, list, roomSnapshot, useF = false, now = "2026-10-14 10:00:00" } = {}) {
   const toasts = [], logs = [];
   const context = vm.createContext({
     console: { ...console, error: () => {} }, db, Date,
     wipList: clone(list || [db.read("wipList/A")]),
     room: clone(roomSnapshot || db.read("equipment/dryingRoom")),
     formData: { A: clone(form) }, getDocRef: reference,
-    getKST: () => "2026-10-14 10:00:00", getFirestore: () => db,
+    process: { env: { REACT_APP_PACKAGING_F_LOT: String(useF) } }, getKST: () => now, getFirestore: () => db,
     setDoc: db.setDoc, runTransaction: db.runTransaction,
     ctx: { showToast: (message, type) => toasts.push({ message, type }) },
     logProcessToGoogleSheet: (...args) => logs.push(clone(args))
   });
-  vm.runInContext(inspectionHandlers + dryingHandlers + `
+  vm.runInContext(lotHelper + "\n" + inspectionHandlers + dryingHandlers + `
     this.inspect = moveNext; this.start = handleStartDrying; this.complete = handleCompleteItem;
     this.config = handleRoomConfig; this.input = handleCompData;`, context);
   return {
@@ -335,4 +336,69 @@ test("an input racing with completion either remains pending or is rejected, nev
     }
     assert.deepEqual(db.read("equipment/dryingRoom").completionData.B, room().completionData.B);
   }
+});
+
+
+test("new ordinary 2:34/3:45 drying handoffs atomically set manufacturing date and distinct final F LOTs without printing", async () => {
+  const initial = records("step7_drying", { type: "234 B1" });
+  initial["wipList/B"] = wip("step7_drying", { id: "B", qty: 20 });
+  initial["wipList/C"] = wip("step7_drying", { id: "C", type: "234 BL3", qty: 5 });
+  const db = database(initial);
+  const list = ["A", "B", "C"].map(id => db.read("wipList/"+id));
+  const first = screen(db, { list, useF: true }), second = screen(db, { list, useF: true }), third = screen(db, { list, useF: true });
+  await Promise.all([first.complete("A"), second.complete("B"), third.complete("C")]);
+  const [a,b,c] = ["A","B","C"].map(id => db.read("wipList/"+id));
+  assert.deepEqual([a.packLot, c.packLot].sort(), ["F261014201", "F261014202"]);
+  assert.equal(b.packLot, "F261014301");
+  for (const x of [a,b,c]) {
+    assert.equal(x.currentStep,"step8");
+    assert.equal(x.packLotManufacturingDate,"2026-10-14");
+    assert.equal(x.packLotIssueDate,"2026-10-14");
+    assert.equal(x.packLotCreatedAt,"2026-10-14 10:00:00");
+    assert.equal(x.packLotManufacturingDateBasis,"drying_to_packaging");
+    assert.equal(x.labelPrintHistory,undefined);
+    assert.equal(x.heatTreatmentHistory[0].completedAt,"2026-09-14 18:00:00");
+  }
+  assert.equal(db.read("systemCounters/packLot-261014").lastFSeries2Seq,2);
+  assert.equal(db.read("systemCounters/packLot-261014").lastFSeries3Seq,1);
+  assert.ok(db.commits.every(ops=>ops.length===3 && ops.every(op=>!op.reference.path.startsWith("print-queue/"))));
+  assert.ok(db.retries()>0);
+});
+
+test("existing LOT, earlier print evidence, experiment and zero-yield never allocate at handoff", async () => {
+  for (const [fields,defs] of [
+    [{packLot:"F261001301",packLotManufacturingDate:"2026-09-14"},2],
+    [{labelPrintJobId:"historic"},2], [{isExperimental:true},2], [{},10]
+  ]) {
+    const initial=records("step7_drying",fields);
+    initial["equipment/dryingRoom"].completionData.A.defects=String(defs);
+    const db=database(initial), h=screen(db,{useF:true});
+    await h.complete();
+    const saved=db.read("wipList/A");
+    assert.equal(saved.currentStep,"step8");
+    assert.equal(saved.packLot,fields.packLot);
+    assert.equal(saved.packLotManufacturingDate,fields.packLotManufacturingDate);
+    assert.equal(saved.packLotManufacturingDateBasis,undefined);
+    assert.equal(db.read("systemCounters/packLot-261014"),undefined);
+  }
+});
+
+test("new allocation fails atomically if a counter is invalid or commit fails", async () => {
+  for (const writeFails of [false,true]){
+    const initial=records("step7_drying");
+    if(!writeFails) initial["systemCounters/packLot-261014"]={lastSeq:0,lastFSeries3Seq:99,dateKey:"261014"};
+    const db=database(initial), h=screen(db,{useF:true}), before=db.snapshot();
+    db.rejectCommit(writeFails);
+    await h.complete(); expectRejected(db,h,before);
+  }
+});
+
+test("two clicks on one new lot consume one F sequence only",async()=>{
+  const db=database(records("step7_drying"));
+  const a=screen(db,{useF:true}),b=screen(db,{useF:true});
+  await Promise.all([a.complete(),b.complete()]);
+  assert.equal(db.read("wipList/A").packLot,"F261014301");
+  assert.equal(db.read("systemCounters/packLot-261014").lastFSeries3Seq,1);
+  assert.equal(db.commits.length,1);
+  assert.equal(a.logs.length+b.logs.length,1);
 });
