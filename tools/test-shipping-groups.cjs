@@ -19,6 +19,89 @@ const { applyShippingQuota } = require("./apply-shipping-quota.cjs");
 const raw = fs.readFileSync(path.join(__dirname, "../src/App.js"), "utf8");
 const source = applyShippingQuota(raw);
 assert.equal(applyShippingQuota(source), source, "rebuilding must preserve the shipping screen");
+
+// Exercise the actual listener and automatic export effects before and after build transforms.
+function openTerminal(activeStep, isAdmin = false) {
+  const events = {}, closed = [], received = [];
+  let status = "", exports = 0, corrections = 0;
+  const context = {
+    user: {}, isUnlocked: true, activeStep, isAdmin, getColRef: name => name,
+    setLiveSync(value) { status = typeof value === "function" ? value(status) : value; },
+    onSnapshot(name, opts, next, error) {
+      assert.equal(opts.includeMetadataChanges, true);
+      assert.ok(!events[name]);
+      events[name] = { next, error };
+      return () => closed.push(name);
+    },
+    setOrderReconcileReady() { corrections++; },
+    syncToGoogleSheets() { exports++; },
+    wipList: [{currentStep: "done"}], orderList: [], shippingHistory: [], inventoryHistory: [],
+    prevSyncCount: {current: {finished: 0, shipped: 0}}
+  };
+  for (const key of ["Inventory", "InventoryHistory", "WipList", "OrderList", "ShippingHistory"]) {
+    context["set" + key] = () => received.push(key);
+  }
+  const between = (from, to) => {
+    const start = source.indexOf(from), end = source.indexOf(to, start);
+    assert.ok(start >= 0 && end > start, from);
+    return source.slice(start, end);
+  };
+  const policy = between("  const processOnly =", "  const [liveSync,");
+  const helper = between("const isQuotaExceeded =", "const compareFinishedProductGroups");
+  const listen = between("    if (!user || !isUnlocked) return;\n    const subscriptions", "  }, [user, isUnlocked]);");
+  const sync = between("    if (!isUnlocked || processOnly", "  }, [wipList, shippingHistory, orderList, inventoryHistory");
+  const close = vm.runInNewContext(policy + helper + "\n(() => {" + listen + "})()", context);
+  const emit = (name, fromCache = false, changed = false) => events[name].next({
+    docs: [], metadata: {fromCache}, docChanges: () => changed ? [{}] : []
+  });
+  const exportCount = () => {
+    context.liveSync = status;
+    vm.runInNewContext("(() => {" + sync + "})()", context);
+    return exports;
+  };
+  return {events, closed, received, close, emit, exportCount, status: () => status, corrections: () => corrections};
+}
+for (const step of ["step3", "step4", "step5", "step5_shrink", "step6", "step7"]) {
+  const t = openTerminal(step);
+  assert.deepEqual(Object.keys(t.events), ["wipList", "equipment"]);
+  t.emit("wipList");
+  assert.equal(t.status(), "loading");
+  t.emit("equipment");
+  assert.equal(t.status(), "ready");
+  assert.equal(t.exportCount(), 0, "a partial view cannot replace complete Sheets data");
+  assert.ok(t.corrections() <= 1, "order and shipping readiness cannot be set");
+  t.close();
+  assert.deepEqual(t.closed, Object.keys(t.events));
+}
+for (const [step, admin] of [["step3", true], ["dashboard", true], ["step0"], ["step1"], ["step2"], ["step8"], ["step9"]]) {
+  const t = openTerminal(step, admin), keys = Object.keys(t.events);
+  assert.deepEqual(keys, ["inventory", "inventoryHistory", "wipList", "orderList", "shippingHistory", "equipment"]);
+  t.emit("wipList", true);
+  assert.equal(t.status(), "offline");
+  assert.equal(t.received.length, 0);
+  keys.slice(0, -1).forEach(key => t.emit(key));
+  assert.equal(t.exportCount(), 0);
+  t.emit("equipment");
+  assert.equal(t.status(), "ready");
+  assert.equal(t.exportCount(), 1);
+  t.emit("wipList");
+  assert.equal(t.received.length, 5);
+  t.emit("wipList", false, true);
+  assert.equal(t.received.length, 6);
+  t.emit("wipList", true);
+  assert.equal(t.status(), "offline");
+  t.emit("wipList");
+  assert.equal(t.status(), "ready");
+  assert.equal(t.received.length, 7);
+  t.events.shippingHistory.error({code: "firestore/resource-exhausted"});
+  t.events.equipment.error({code: "unavailable"});
+  t.emit("wipList");
+  assert.equal(t.status(), "quota");
+  t.close();
+  assert.deepEqual(t.closed, keys);
+}
+console.log("PASS process terminals read WIP and equipment only, full screens retain all listeners, exports and cleanup");
+
 const normalize = source.slice(source.indexOf("const normalizeProductType ="), source.indexOf("const getProductShade ="));
 const lotReaders = source.slice(source.indexOf("const getTraceMixLot ="), source.indexOf("const getProductionLot ="));
 const start = source.indexOf("const getFinishedStock =");

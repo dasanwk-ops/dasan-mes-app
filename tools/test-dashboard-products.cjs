@@ -11,7 +11,8 @@ const ast=babel.parseSync(source,{babelrc:false,configFile:false,parserOpts:{sou
 const names=new Set(['normalizeProductType','getProductLabel','getOrderProgress','compareFinishedProductGroups','groupDashboardProducts','PROCESS_STEPS']);
 const functions=new Set(['DashboardView','DashboardProductBreakdown']);
 const nodes=ast.program.body.filter(n=>n.type==='VariableDeclaration' && n.declarations.some(d=>names.has(d.id?.name)) || n.type==='FunctionDeclaration' && functions.has(n.id.name));
-const selected=nodes.map(n=>source.slice(n.start,n.end)).join('\n');
+const closure=fs.readFileSync(path.join(__dirname,'../src/fullyDefectiveClosure.js'),'utf8').replace(/^export const /gm,'const ');
+const selected=[closure,...nodes.map(n=>source.slice(n.start,n.end))].join('\n');
 let databaseCalls=0,scrollCalls=0;const navigation=[];
 const noWrite=()=>{databaseCalls++;throw Error('Production access forbidden in fixture');};
 HTMLElement.prototype.scrollIntoView=function(){scrollCalls++;};

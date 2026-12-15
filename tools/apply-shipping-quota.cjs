@@ -9,7 +9,7 @@ function applyShippingQuota(source) {
   if (text.includes("const [planQuotaError, setPlanQuotaError]")) {
     if (!text.includes("const isQuotaExceeded =") || !text.includes("ctx.setPlanQuota?.(limited)") ||
         !text.includes("return () => subscriptions.forEach(")) throw Error("Incomplete shipping quota integration");
-    return source;
+    return limitProcessReads(text).replace(/\n/g, newline);
   }
   function once(before, after) {
     const start = text.indexOf(before);
@@ -101,7 +101,35 @@ const compareFinishedProductGroups = (a, b) => {`);
         {planQuotaError && <p role="alert" className="rounded-lg border border-red-200 bg-red-50 p-3 text-sm font-bold text-red-800">
           데이터베이스 사용 한도 초과로 출고지시가 저장되지 않았습니다. 선택한 LOT와 수량은 이 화면에 유지됩니다. 한도가 복구되면 출고대기 목록을 확인한 뒤 다시 등록해 주세요.
         </p>}`);
-  return text.replace(/\n/g, newline);
+  return limitProcessReads(text).replace(/\n/g, newline);
+}
+
+// These dedicated terminals stay on one step for the whole unlocked session.
+// An administrator on the same step can navigate anywhere and needs all data.
+function limitProcessReads(text) {
+  const policy = '  const processOnly = !isAdmin && ["step3", "step4", "step5", "step5_shrink", "step6", "step7"].includes(activeStep);';
+  const guard = '    if (!isUnlocked || processOnly || liveSync !== "ready") return;';
+  const skip = '      if (processOnly && col !== "wipList") return;';
+  if (!text.includes(policy)) {
+    const substitutions = [
+      ['  const [liveSync, setLiveSync] = useState("loading");', line => policy + "\n" + line],
+      ['    if (!isUnlocked || liveSync !== "ready") return;', () => guard],
+      ['inventoryHistory, isUnlocked, liveSync]);', () => 'inventoryHistory, isUnlocked, liveSync, processOnly]);'],
+      ['    const setupListener = (col, setter) => listen(col, snap => setter(snap.docs.map(d => ({ id: d.id, ...d.data() }))));',
+        () => `    const setupListener = (col, setter) => {
+${skip}
+      listen(col, snap => setter(snap.docs.map(d => ({ id: d.id, ...d.data() }))));
+    };`]
+    ];
+    for (const [before, transform] of substitutions) {
+      if (text.split(before).length !== 2) throw Error("Expected one process reader integration point: " + before);
+      text = text.replace(before, transform);
+    }
+  }
+  if (![guard, skip, 'liveSync, processOnly]);', 'listen("equipment",'].every(part => text.includes(part))) {
+    throw Error("Incomplete process listener policy");
+  }
+  return text;
 }
 
 module.exports = { applyShippingQuota };
