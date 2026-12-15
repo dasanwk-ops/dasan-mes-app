@@ -15,7 +15,10 @@ global.IS_REACT_ACT_ENVIRONMENT = true;
 const React = require("react");
 const { createRoot } = require("react-dom/client");
 const { act, Simulate } = require("react-dom/test-utils");
-const source = fs.readFileSync(path.join(__dirname, "../src/App.js"), "utf8");
+const { applyShippingQuota } = require("./apply-shipping-quota.cjs");
+const raw = fs.readFileSync(path.join(__dirname, "../src/App.js"), "utf8");
+const source = applyShippingQuota(raw);
+assert.equal(applyShippingQuota(source), source, "rebuilding must preserve the shipping screen");
 const normalize = source.slice(source.indexOf("const normalizeProductType ="), source.indexOf("const getProductShade ="));
 const lotReaders = source.slice(source.indexOf("const getTraceMixLot ="), source.indexOf("const getProductionLot ="));
 const start = source.indexOf("const getFinishedStock =");
@@ -40,7 +43,7 @@ let history = [
 ];
 const originalHistory = JSON.stringify(history);
 const original = JSON.stringify(stock);
-let confirmation, transactions = 0;
+let confirmation, transactions = 0, transactionError = null;
 const writes = [], logs = [];
 const ctx = { showConfirm: (_text, callback) => { confirmation = callback; }, showToast: () => {} };
 const sandbox = { React, useState: React.useState, useRef: React.useRef, console,
@@ -51,6 +54,7 @@ const sandbox = { React, useState: React.useState, useRef: React.useRef, console
   logProcessToGoogleSheet: (...args) => logs.push(args),
   runTransaction: async (_db, callback) => {
     transactions++;
+    if (transactionError) throw transactionError;
     const pending = [];
     await callback({
       get: async ref => ({ exists: () => stock.some(w => w.id === ref.id), data: () => ({ ...stock.find(w => w.id === ref.id) }) }),
@@ -276,7 +280,25 @@ const historySummary = () => document.querySelector('[data-testid="shipping-hist
   await change(document.querySelector('[aria-label="예상출고일"]'),"2026-11-02");
   await change(document.querySelector('[aria-label="예정 출고처"]'),"이엔씨");
   assert.match(planButton().textContent,/2 LOT \/ 50 EA/);
+  const beforeQuota = JSON.stringify(stock);
+  const quotaStart = transactions;
+  for (const error of [new Error("Quota exceeded."), { code: "resource-exhausted" }]) {
+    transactionError = error;
+    await click(planButton()); await act(async()=>confirmation()); await render();
+    assert.match(document.querySelector('[role="alert"]').textContent,/한도 초과로 출고지시가 저장되지 않았습니다/);
+    assert.equal(JSON.stringify(stock),beforeQuota);
+    assert.equal(writes.length,writesBeforePlan);
+    assert.equal(logs.length,logBeforePlan);
+    assert.match(planButton().textContent,/2 LOT \/ 50 EA/);
+    assert.equal(document.querySelector('[aria-label="예상출고일"]').value,"2026-11-02");
+    assert.equal(document.querySelector('[aria-label="예정 출고처"]').value,"이엔씨");
+    assert.equal(planButton().disabled,false);
+  }
+  assert.equal(transactions,quotaStart+2);
+  transactionError = null;
   await click(planButton()); await act(async()=>confirmation()); await render();
+  assert.equal(document.querySelector('[role="alert"]'),null);
+  console.log("PASS quota failure preserves selection, date and stock without writes, logs or automatic replay");
   assert.equal(stock.find(w=>w.id==="a").qty,40);
   assert.equal(stock.find(w=>w.id==="b").qty,40);
   assert.equal(stock.find(w=>w.id==="a").shippingPlan.qty,30);
