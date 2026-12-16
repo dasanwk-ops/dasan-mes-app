@@ -5250,9 +5250,15 @@ nextProcessLogs.push({
 function Step6Inspection({ wipList, ctx }) {
   const pendingWip = wipList.filter((w) => w.currentStep === "step6");
   const [formData, setFormData] = useState({});
+  const [dimensionWarning, setDimensionWarning] = useState(null);
   const handleDataChange = (id, field, val) => setFormData((prev) => ({ ...prev, [id]: { ...(prev[id] || {}), [field]: val } }));
 
-  const moveNext = async (id) => {
+  const moveNext = async (id, acknowledgedMissing = "") => {
+    const w = pendingWip.find((item) => item.id === id);
+    if (!w) {
+      setDimensionWarning(null);
+      return ctx.showToast("검수 대상의 공정이 변경되었습니다. 최신 상태를 확인해주세요.", "error");
+    }
     const data = formData[id] || {};
     if (!data.operator) return ctx.showToast("작업자 성명을 입력해주세요.", "error");
 
@@ -5263,6 +5269,15 @@ function Step6Inspection({ wipList, ctx }) {
     const measuredAt = getKST();
     const preMachiningOuterDia = String(data.preMachiningOuterDia || "").trim();
     const preMachiningHeight = String(data.preMachiningHeight || "").trim();
+    const missing = [
+      ...(!preMachiningOuterDia ? ["가공 전 외경"] : []),
+      ...(!preMachiningHeight ? ["가공 전 높이"] : []),
+    ].join(", ");
+    if (!w.isExperimental && missing && missing !== acknowledgedMissing) {
+      setDimensionWarning({ id, missing });
+      return;
+    }
+    setDimensionWarning(null);
     const preDimensionText =
       preMachiningOuterDia || preMachiningHeight
         ? `가공 전 외경:${preMachiningOuterDia || "미입력"}mm | 가공 전 높이:${preMachiningHeight || "미입력"}mm`
@@ -5272,14 +5287,13 @@ function Step6Inspection({ wipList, ctx }) {
     const dimensionText = `${preDimensionText} | ${postDimensionText}`;
 
     try {
-      const w = wipList.find((i) => i.id === id);
       const completed = await runTransaction(db, async transaction => {
         const wipRef = getDocRef("wipList", id);
         const snap = await transaction.get(wipRef);
         if (!snap.exists()) throw new Error("검수 대상 로트가 없습니다.");
         const live = snap.data();
         const liveQty = Number(live.qty);
-        if (!w || live.currentStep !== "step6" || !Number.isInteger(liveQty) || liveQty !== Number(w.qty)) {
+        if (live.currentStep !== "step6" || !Number.isInteger(liveQty) || liveQty !== Number(w.qty) || Boolean(live.isExperimental) !== Boolean(w.isExperimental)) {
           throw new Error("검수 대상의 공정 또는 수량이 변경되었습니다. 최신 상태를 확인해주세요.");
         }
         if (!Number.isInteger(defectQty) || defectQty < 0 || defectQty > liveQty) {
@@ -5373,7 +5387,7 @@ function Step6Inspection({ wipList, ctx }) {
                           />
                         </label>
                       </div>
-                      <div className="mt-1 text-[9px] text-slate-400 text-center">미입력 가능</div>
+                      <div className="mt-1 text-[9px] text-slate-400 text-center">{wip.isExperimental ? "미입력 가능" : "미입력 시 완료 전 확인"}</div>
                     </td>
                     <td className="p-4">
                       <div className="grid grid-cols-2 gap-1.5 w-52 mx-auto">
@@ -5391,7 +5405,18 @@ function Step6Inspection({ wipList, ctx }) {
                     </td>
                     <td className="p-4"><input type="text" onChange={(e) => handleDataChange(wip.id, "operator", e.target.value)} className="w-20 border p-1.5 text-xs rounded font-bold focus:border-indigo-400 outline-none" placeholder="성명" /></td>
                     <td className="p-4"><input type="text" onChange={(e) => handleDataChange(wip.id, "memo", e.target.value)} className="w-full border p-1.5 text-xs rounded focus:border-indigo-400 outline-none" placeholder="특이사항 입력" /></td>
-                    <td className="p-4 text-center"><button onClick={() => moveNext(wip.id)} className="bg-indigo-600 hover:bg-indigo-700 text-white px-4 py-2 rounded-lg text-xs font-black shadow-sm transition-transform active:scale-95">완료</button></td>
+                    <td className="p-4 text-center"><button onClick={() => moveNext(wip.id)} className="bg-indigo-600 hover:bg-indigo-700 text-white px-4 py-2 rounded-lg text-xs font-black shadow-sm transition-transform active:scale-95">완료</button>
+                      {dimensionWarning?.id === wip.id && (
+                        <div role="alert" className="mt-2 rounded-lg border border-amber-300 bg-amber-50 p-3 text-sm text-amber-900">
+                          <p className="font-bold">가공 전 치수 누락: {dimensionWarning.missing}</p>
+                          <p className="mt-1">치수를 입력하거나, 빈 상태로 검수를 완료할지 확인해주세요.</p>
+                          <div className="mt-3 flex flex-wrap gap-2">
+                            <button type="button" autoFocus onClick={() => setDimensionWarning(null)} className="rounded bg-indigo-600 px-3 py-2 text-xs font-bold text-white">돌아가서 입력</button>
+                            <button type="button" onClick={() => moveNext(dimensionWarning.id, dimensionWarning.missing)} className="rounded border border-amber-400 bg-white px-3 py-2 text-xs font-bold">미입력 상태로 완료</button>
+                          </div>
+                        </div>
+                      )}
+                    </td>
                   </tr>
                 );
               })
