@@ -96,13 +96,15 @@ const room = (extra = {}) => ({
 const records = (stage, wipExtra = {}, roomExtra = {}) => ({
   "wipList/A": wip(stage, wipExtra), "equipment/dryingRoom": room(roomExtra)
 });
-const defaultForm = { operator: "검수담당", defects: "2", defectReason: "외관", preMachiningOuterDia: "100.2", prodH: "25" };
+const defaultForm = { operator: "검수담당", defects: "2", defectReason: "외관", preMachiningOuterDia: "100.2", preMachiningHeight: "26", prodH: "25" };
 
 function screen(db, { form = defaultForm, list, roomSnapshot, useF = false, now = "2026-10-14 10:00:00" } = {}) {
   const toasts = [], logs = [];
   const context = vm.createContext({
     console: { ...console, error: () => {} }, db, Date,
     wipList: clone(list || [db.read("wipList/A")]),
+    pendingWip: clone(list || [db.read("wipList/A")]).filter(w => w?.currentStep === "step6"),
+    setDimensionWarning: () => {},
     room: clone(roomSnapshot || db.read("equipment/dryingRoom")),
     formData: { A: clone(form) }, getDocRef: reference,
     process: { env: { REACT_APP_PACKAGING_F_LOT: String(useF) } }, getKST: () => now, getFirestore: () => db,
