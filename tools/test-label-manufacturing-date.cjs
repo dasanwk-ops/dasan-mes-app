@@ -18,7 +18,7 @@ const ctx=vm.createContext({Date});
 vm.runInContext(helper+';this.resolve=getLabelManufacturingDate;this.normalize=normalizeManufacturingDate;this.confirm=confirmLabelManufacturingDate;',ctx);
 const resolve=x=>clone(ctx.resolve(x,today));
 const base=()=>({id:'legacy',mixLot:'LEGACY-MIX-B',packLot:'F-LEGACY-001',type:'345 BL1',height:'30',qty:56,currentStep:'step8',shrinkageRate:'19.42',details:'[2026-09-07 10:00:00] [배합완료] 이전 생산 이력'});
-function setup({wip=base(),live=wip,form={},failCommit=false}={}){
+function setup({wip=base(),live=wip,form={},failCommit=false,recover=false}={}){
  let record=clone(live);const before=clone(record);const jobs=[],toasts=[];let commits=0;
  const c=vm.createContext({Date,console,wipList:[clone(wip)],formData:{[wip.id]:form},printingRef:{current:new Set()},setPrinting:()=>{},setPrintedStatus:()=>{},setLabelPreview:()=>{},
   ctx:{showToast:(message,type)=>toasts.push({message,type})},getKST:()=>today+' 10:30:00',
@@ -27,13 +27,14 @@ function setup({wip=base(),live=wip,form={},failCommit=false}={}){
   doc:(_db,col,id)=>({path:col+'/'+id,id}),getDocRef:(col,id)=>({path:col+'/'+id,id}),
   runTransaction:async(_db,fn)=>{
    const writes=[];
-   const result=await fn({get:async ref=>{assert.equal(writes.length,0);return {exists:()=>true,data:()=>clone(record)};},set:(ref,data)=>writes.push({kind:'set',ref,data:clone(data)}),update:(ref,data)=>writes.push({kind:'update',ref,data:clone(data)})});
+   const result=await fn({get:async ref=>{assert.equal(writes.length,0);return {exists:()=>!ref.path.startsWith("print-queue/"),data:()=>clone(record)};},set:(ref,data)=>writes.push({kind:'set',ref,data:clone(data)}),update:(ref,data)=>writes.push({kind:'update',ref,data:clone(data)})});
    if(failCommit)throw Error('Simulated queue commit rejection');
    for(const write of writes){if(write.kind==='set')jobs.push(write.data);else record={...record,...write.data};}commits++;
    return result;
   }
  });
- vm.runInContext(helper+lotHelper+helpers+handler+';this.print=handlePrintLabel;',c);
+ vm.runInContext(helper+lotHelper+helpers+handler+';this.print=handlePrintLabel;this.binding=printKey;',c);
+ if(recover) Object.assign(form,{operator:'담당',specialNote:'기존 라벨 회수',previousCleared:c.binding(wip,'담당')});
  return {print:()=>c.print(wip.id),jobs,toasts,before,record:()=>clone(record),commits:()=>commits};
 }
 
@@ -78,7 +79,7 @@ test('confirmed date is label-only, audited atomically, retained on reprint with
  const record=h.record();assert.equal(record.heatTreatmentHistory,undefined);assert.equal(record.qty,56);assert.equal(record.currentStep,'step8');
  assert.deepEqual(record.labelManufacturingDateConfirmation,{date:'2026-09-20',reason:'열처리 작업일지 확인',confirmedBy:'담당',confirmedAt:today+' 10:30:00'});
  assert.match(record.details,/라벨 제조일 확인/);assert.doesNotMatch(record.details,/\[열처리완료\]/);
- const reprint=setup({wip:record,form:{defects:'1'}});await reprint.print();assert.equal(reprint.jobs[0].mfgDate,'2026-09-20');
+ const reprint=setup({wip:record,form:{defects:'1'},recover:true});await reprint.print();assert.equal(reprint.jobs[0].mfgDate,'2026-09-20');
  assert.equal((reprint.record().details.match(/\[라벨 제조일 확인\]/g)||[]).length,1);
 });
 test('failed print commit neither confirms a date nor appends a success history',async()=>{
@@ -110,7 +111,7 @@ test("handoff date wins over heat and stays unchanged across later first print a
  assert.equal(first.jobs[0].udiPiType,"10");
  assert.equal(first.jobs[0].mfgDate,"2026-09-26");
  assert.deepEqual(first.record().heatTreatmentHistory,wip.heatTreatmentHistory);
- const later=setup({wip:first.record()}); await later.print();
+ const later=setup({wip:first.record(),recover:true}); await later.print();
  assert.equal(later.jobs[0].mfgDate,"2026-09-26");
  assert.equal(later.jobs[0].lotNumber,wip.packLot);
 });

@@ -16,6 +16,7 @@ const outboundCode = section("  const handleOutboundLot =", "\n  return (");
 const mixingCode = section("  const handleCompleteMix =", "\n  return (");
 const moldingCode = section("  const moveNext =", "\n  return (", source.indexOf("function Step3FirstMolding("));
 const stepsCode = section("  const WIP_STEPS =", "  const handleSyncGoogleSheet =");
+const manualGuard = section("const ensureWipUnlinked =", "const SyncInput =");
 const saveCode = section("  const handleSaveWip =", "  const handleDeleteWip =");
 const deleteCode = section("  const handleDeleteWip =", "  const handleSaveInv =");
 const fixture = (currentStep = "step1") => ({
@@ -81,8 +82,8 @@ function screen(db, kind, { form = {}, edit = {} } = {}) {
     outbound: [outboundCode, "handleOutboundLot", original],
     mixing: [mixingCode, "handleCompleteMix", undefined],
     molding: [moldingCode, "moveNext", "A"],
-    save: [stepsCode + saveCode, "handleSaveWip", original],
-    remove: [deleteCode, "handleDeleteWip", "A"]
+    save: [manualGuard + stepsCode + saveCode, "handleSaveWip", original],
+    remove: [manualGuard + deleteCode, "handleDeleteWip", "A"]
   };
   const [code, name, argument] = handlers[kind];
   vm.runInContext(code + `;this.run = ${name};`, context);
@@ -180,14 +181,27 @@ test("first molding refuses a concurrent quantity correction", async () => {
   assert.equal(view.toasts.at(-1).type, "error");
 });
 
-test("first molding retains the intentional actual-yield override and appends to live history", async () => {
+test("first molding rejects yield above input with no writes, including a defect count", async () => {
   const original = fixture("step3"), db = database({ "wipList/A": original });
   const view = screen(db, "molding", { form: { actualQty: "12", defects: "1", defectReason: "crack" } });
+  await view.run();
+  assert.equal(view.toasts.at(-1).type, "error");
+  assert.equal(db.commits(), 0);
+  assert.equal(view.logs.length, 0);
+  assert.deepEqual(db.read("wipList/A"), original);
+});
+
+test("first molding appends a confirmed lower actual yield to live history", async () => {
+  const original = fixture("step3"), db = database({ "wipList/A": original });
+  const view = screen(db, "molding", { form: { actualQty: "9", defects: "1", defectReason: "crack", specialNote: "powder loss" } });
   db.write("wipList/A", { ...original, details: "Current trace", extraTrace: "keep" });
   await view.run();
+  assert.equal(db.commits(), 0);
+  await view.confirm();
   const after = db.read("wipList/A");
   assert.equal(after.currentStep, "step4");
-  assert.equal(after.qty, 11);
+  assert.equal(after.qty, 8);
+  assert.ok(after.details.includes("powder loss"));
   assert.equal(after.extraTrace, "keep");
   assert.ok(after.details.startsWith("Current trace"));
   assert.equal(view.toasts.at(-1).type, "success");

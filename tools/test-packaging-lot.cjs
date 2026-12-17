@@ -62,7 +62,7 @@ function database(records = {}) {
   };
 }
 
-function screen(db, id, { form = {}, now = "2026-10-16 10:00:00", issueFLot = false } = {}) {
+function screen(db, id, { form = {}, now = "2026-10-16 10:00:00", issueFLot = false, recover = false, physical = false } = {}) {
   const wip = db.read(`wipList/${id}`);
   const toasts = [], previews = [];
   const context = vm.createContext({
@@ -78,7 +78,9 @@ function screen(db, id, { form = {}, now = "2026-10-16 10:00:00", issueFLot = fa
     getProductSKU: (value, height) => `Z${value.replace(/\s/g, "")}${height}`
   });
   vm.runInContext(lotHelper + dateHelper + existingHelpers + lotReaders + completeHandler + printHandler +
-    ";this.print = handlePrintLabel; this.complete = moveNext; this.split = splitPackagingIdentity; this.format = formatPackagingLot; this.labelLines = packagingLotLabelLines;", context);
+    ";this.print = handlePrintLabel; this.complete = moveNext; this.binding=printKey; this.split = splitPackagingIdentity; this.format = formatPackagingLot; this.labelLines = packagingLotLabelLines;", context);
+  if (recover) Object.assign(form, {operator:"담당",specialNote:"기존 라벨 회수",previousCleared:context.binding(wip,"담당")});
+  if (physical) form.physicalCheck = context.binding(wip, form.operator);
   return { print: () => context.print(id), complete: () => context.complete(id), toasts, previews,
     split: wip => clone(context.split(wip)), format: (...args) => context.format(...args),
     labelLines: lot => clone(context.labelLines(lot)) };
@@ -159,8 +161,9 @@ test("two screens printing the same lot concurrently create one job and consume 
 test("reprinting preserves the assigned lot, counter and audit links", async () => {
   const db = database({ "wipList/A": fixture("A") });
   await screen(db, "A").print();
-  await screen(db, "A", { now: "2026-10-17 10:00:00" }).print();
+  await screen(db, "A", { now: "2026-10-17 10:00:00", recover:true }).print();
   const jobs = db.entries("print-queue/").map(([, value]) => value);
+  assert.deepEqual(jobs.map(j=>j.status), ["cancelled","pending"]);
   assert.equal(jobs.length, 2); assert.ok(jobs.every(j => j.lotNumber === "26101425TUS501"));
   assert.ok(jobs.every(j => j.lotNumberLine1 === "261014" && j.lotNumberLine2 === "25TUS501"));
   assert.equal(db.read("systemCounters/packLot-US5-261014").lastSeq, 1);
@@ -189,7 +192,7 @@ for (const [description, evidence] of legacyIdentityCases) {
   test(`missing packLot preserves and canonicalizes ${description} without consuming a sequence`, async () => {
     const original = { ...fixture("A"), ...evidence };
     const db = database({ "wipList/A": original });
-    const h = screen(db, "A"); await h.print();
+    const h = screen(db, "A", { recover: true }); await h.print();
     const saved = db.read("wipList/A");
     assert.equal(h.toasts.at(-1).type, "success");
     assert.equal(saved.packLot, "F260914018");
@@ -200,7 +203,7 @@ for (const [description, evidence] of legacyIdentityCases) {
       assert.deepEqual(saved[key], original[key], `production field ${key} must be preserved`);
     }
     if (original.labelPrintHistory) assert.deepEqual(saved.labelPrintHistory[0], original.labelPrintHistory[0]);
-    await screen(db, "A", { now: "2026-10-17 10:00:00" }).print();
+    await screen(db, "A", { now: "2026-10-17 10:00:00", recover:true }).print();
     assert.equal(db.read("wipList/A").packLotRecoveredAt, saved.packLotRecoveredAt);
     assert.ok(db.entries("print-queue/").every(([, job]) => job.lotNumber === "F260914018"));
     assert.equal(db.entries("systemCounters/").length, 0);
@@ -264,7 +267,7 @@ test("an internal MIX alias in lot is retained as trace data and does not become
   assert.equal(db.read("wipList/A").lot, original.lot);
   assert.equal(db.entries("print-queue/")[0][1].lotNumber, "26101425TUS501");
   assert.equal(db.read("systemCounters/packLot-US5-261014").lastSeq, 1);
-  await screen(db, "A").print();
+  await screen(db, "A", {recover:true}).print();
   assert.equal(db.entries("print-queue/").length, 2);
   assert.equal(db.read("systemCounters/packLot-US5-261014").lastSeq, 1);
 });
@@ -351,7 +354,7 @@ for (const [description, evidence] of legacyIdentityCases) {
 
 test("packaging completion retains assigned lot and MIX linkage", async () => {
   const db = database({ "wipList/A": fixture("A") }); await screen(db, "A").print();
-  const h = screen(db, "A", { form: { operator: "담당" } }); await h.complete();
+  const h = screen(db, "A", { form: { operator: "담당" }, physical:true }); await h.complete();
   assert.equal(db.read("wipList/A").currentStep, "done");
   assert.equal(db.read("wipList/A").packLot, "26101425TUS501");
   assert.equal(db.read("wipList/A").productionLot, fixture("A").mixLot);
@@ -436,7 +439,7 @@ for (const machine of ["A", "B"]) {
       // the actual print handler after bringing the synthetic child to packaging.
       db.write(`wipList/${child.id}`, { ...child, currentStep: "step8" });
       for (let attempt = 0; attempt < 2; attempt++) {
-        const h = screen(db, child.id); await h.print();
+        const h = screen(db, child.id, { recover: Boolean(attempt || previouslyPrinted) }); await h.print();
         assert.equal(h.toasts.at(-1).type, "success");
         assert.equal(db.read(`wipList/${child.id}`).packLot, "F260914018");
       }
@@ -449,7 +452,7 @@ for (const machine of ["A", "B"]) {
 
 test("actual shipping handler carries new LOT through partial and full shipment", async () => {
   const db = database({ "wipList/A": fixture("A") });
-  await screen(db, "A").print(); await screen(db, "A", { form: { operator: "담당" } }).complete();
+  await screen(db, "A").print(); await screen(db, "A", { form: { operator: "담당" }, physical:true }).complete();
   const start = source.indexOf("  const handleShip =", source.indexOf("function Step9FinishedGoods("));
   const handler = source.slice(start, source.indexOf("\n  const inventorySummary", start));
   const planHelpers = source.slice(source.indexOf("  const readPlan =", source.indexOf("function Step9FinishedGoods(")), source.indexOf("  const plannedLots =", source.indexOf("function Step9FinishedGoods(")));
@@ -495,7 +498,7 @@ test("F opt-in preserves both already-issued schemes and a new F reprint even wi
   const db = database({ "wipList/A": { ...fixture("A"), packLot: "26101425TUS501" },
     "wipList/B": { ...fixture("B"), packLot: "F260914018" }, "wipList/C": fixture("C") });
   for (const id of ["A", "B", "C"]) await screen(db, id, { issueFLot: true }).print();
-  await screen(db, "C", { now: "2026-10-17 11:00:00" }).print();
+  await screen(db, "C", { now: "2026-10-17 11:00:00", recover:true }).print();
   assert.deepEqual(db.entries("print-queue/").map(([, job]) => job.lotNumber),
     ["26101425TUS501", "F260914018", "F261016301", "F261016301"]);
   assert.deepEqual(db.entries("print-queue/").map(([, job]) => job.udiPiType ?? null), [null, null, "10", "10"]);

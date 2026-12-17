@@ -102,6 +102,10 @@ function setup({ live = baseFurnace(), screen = live, wip, desks = {}, legacy = 
   vm.runInContext(`${handler}\nthis.complete = toggleHeating; this.info = handleFurnaceInfo;`, context);
   return { complete: (id = fid) => context.complete(id), alerts, logs,
     memo: (id, value) => context.info(id, 'memo', value),
+    undo: (request, admin = true, uid = 'test-admin') => context.undoHeatStart(request, admin, uid),
+    review: fid => ({fid, screen:clone(data['equipment/furnaces'][fid]),confirmed:true,actor:'test',reason:'mistaken start before firing',
+      reviewed:Object.fromEntries(Object.entries(data).filter(([k])=>k.startsWith('wipList/')).map(([,w])=>[w.id,context.heatReviewKey(w)]))}),
+    refresh: () => { context.furnaces = clone(data['equipment/furnaces']); },
     // Simulate the local tablet reloading a changed equipment document after the first commit.
     resyncFurnace: (id, edit) => {
       edit(data['equipment/furnaces'][id]);
@@ -228,7 +232,7 @@ test('lab single chamber preserves quantity/history and uses a separate measurem
 });
 
 test('lab assignments are deducted from the waiting quantity', () => {
-  const code = section('  const getRemainingQty =', '  const updateSlotData =');
+  const code = section('  const getRemainingQty =', '  const handleSlotClick =');
   const context = vm.createContext({
     wipList: [{id:'w1',qty:12}],
     furnaces: {1:{slotData:{L1:{wipId:'w1',qty:4}}},lab:{slotData:{SINGLE:{wipId:'w1',qty:6}}}},
@@ -673,7 +677,7 @@ for (const [name, change] of Object.entries({
   'underallocated': input => input.otherFurnace.slotData.L5.qty--,
   'overallocated': input => input.otherFurnace.slotData.L5.qty++,
   'extra allocation despite a full local load': input => { input.wip.qty = 42; },
-  'unstable allocation on an idle furnace': input => { input.otherFurnace.isHeating = false; },
+  'idle furnace with stale start time': input => { input.otherFurnace.isHeating = false; },
   'different MIX on the other furnace': input => { input.otherFurnace.slotData.L5.mixLot = 'MIX-OTHER'; },
   'same total with invalid slot quantities': input => {
     input.otherFurnace.slotData.L5.qty = 0;
@@ -702,18 +706,17 @@ function assignmentScreen(fid, slotId) {
   const alerts = [];
   let writes = 0;
   const context = vm.createContext({
-    selectedWipId: 'w1', wipList: [original], furnaces: clone(live), promptData: {},
+    selectedWipId: 'w1', wipList: [clone(original)], furnaces: clone(live), promptData: {},
     getRemainingQty: () => 10, getFirestore: () => ({}),
     getDocRef: (collection, id) => `${collection}/${id}`,
     setAlertModal: value => alerts.push(value),
     setPromptData: value => { context.promptData = value; },
-    updateSlotData: async (id, slotData) => { live = { ...live, [id]: { ...live[id], slotData } }; writes++; },
     runTransaction: async (_db, callback) => {
       const pending = [];
       const result = await callback({
         get: async ref => {
           assert.equal(pending.length, 0);
-          const value = ref === 'equipment/furnaces' ? live : original;
+          const value = ref === 'equipment/furnaces' ? live : ref === 'equipment/shrinkDesks' ? {} : original;
           return { exists: () => true, data: () => clone(value) };
         },
         set: (ref, value) => { assert.equal(ref, 'equipment/furnaces'); pending.push(clone(value)); },
@@ -727,6 +730,8 @@ function assignmentScreen(fid, slotId) {
   return { select: () => context.selectSlot(fid, slotId), confirm: () => context.confirm(),
     prompt: () => clone(context.promptData), data: () => clone(live), writes: () => writes,
     occupy: () => { live[fid].slotData[slotId] = { wipId: 'concurrent', mixLot: 'KEEP', qty: 5 }; },
+    reserveElsewhere: () => { live[2] = { isHeating: false, slotData: { R2: { wipId: 'w1', qty: 10 } } }; },
+    moveWip: () => { original.currentStep = 'step5_shrink'; },
     changeSelection: () => { context.selectedWipId = 'different-selection'; }, alerts };
 }
 
@@ -772,4 +777,152 @@ test('edge assignment refuses a concurrent occupied slot without overwriting it'
   assert.equal(h.writes(), 0);
   assert.equal(h.alerts.at(-1).type, 'error');
   assert.deepEqual(h.data(), before);
+});
+
+for (const change of ['reserveElsewhere', 'moveWip']) test('ordinary assignment checks fresh WIP and peer: ' + change, async () => {
+  const h = assignmentScreen('1', 'L2');
+  h.select();
+  h[change]();
+  const before = h.data();
+  await h.confirm();
+  assert.equal(h.writes(), 0);
+  assert.equal(h.alerts.at(-1).type, 'error');
+  assert.deepEqual(h.data(), before);
+});
+
+for (const [label, change] of Object.entries({
+  'one unallocated unit': i => i.otherFurnace.slotData.R5.qty--,
+  'one excess unit': i => i.otherFurnace.slotData.R5.qty++,
+  'already moved': i => { i.wip.currentStep = 'step6'; },
+  'experiment spanning both furnaces': i => { i.wip.isExperimental = true; },
+  'different material': i => { i.otherFurnace.slotData.R6.type = 'other'; },
+  'pending measurement': i => { i.desks = { 2: { queue: [{slotData: {L2:{wipId:'w1',qty:9}}}] } }; },
+})) test('start blocked before any update: ' + label, async () => {
+  const input = pairedLoad();
+  for (const f of [input.live, input.otherFurnace]) Object.assign(f, {isHeating:false, startedAt:''});
+  change(input);
+  const h = setup(input), before = h.data();
+  await h.complete(1);
+  assert.equal(h.alerts.at(-1).type, 'error');
+  assert.deepEqual(h.data(), before);
+  assert.equal(h.logs.length, 0);
+  assert.equal(h.commits(), 0);
+});
+
+for (const first of [1, 2]) test('correct staggered start and completion: first H' + first, async () => {
+  const input = pairedLoad(), second = 3-first;
+  for (const f of [input.live, input.otherFurnace]) Object.assign(f, {isHeating:false, startedAt:''});
+  const h = setup({...input, retryOnce:true}), before = h.data();
+  await h.complete(first);
+  h.refresh();
+  assert.equal(h.data()['equipment/furnaces'][first].isHeating, true);
+  await h.complete(first);
+  h.refresh();
+  const reserved = h.data()['wipList/w1'];
+  assert.equal(reserved.heatFurnaceSplit.awaitingStart, true);
+  assert.equal(reserved.heatFurnaceSplit.pending, true);
+  assert.equal(reserved.qty, first === 1 ? 40 : 42);
+  assert.deepEqual(h.data()['equipment/furnaces'][second], before['equipment/furnaces'][second]);
+  assert.equal(h.logs.length, 6);
+  await h.complete(second);
+  h.refresh();
+  const started = h.data()['equipment/furnaces'][second];
+  assert.ok(started.isHeating && started.cycleId);
+  assert.equal(h.data()['wipList/w1'].heatFurnaceSplit.cycleId, started.cycleId);
+  await h.complete(second);
+  const rows = resultingWips(h.data());
+  assert.equal(rows.length, 12);
+  assert.equal(h.logs.length, 12);
+  assert.equal(rows.reduce((total,w)=>total+w.qty,0), 246);
+  assert.ok(rows.every(row=>row.currentStep === 'step5_shrink'));
+});
+
+for (const phase of ['start', 'finish']) test('single load rejects duplicated queued WIP on ' + phase, async () => {
+  const live = baseFurnace();
+  live.isHeating = phase === 'finish';
+  const h = setup({live,desks:{2:{queue:[{slotData:{L2:{wipId:'w1',qty:10}}}]}}});
+  const before = h.data();
+  await h.complete();
+  assert.match(h.alerts.at(-1).message, /수축률 측정대/);
+  assert.deepEqual(h.data(), before);
+});
+
+test('admin correction requires confirmation, authorization, audit and a fresh cycle', async () => {
+  const h = setup(), before = h.data(), f = before['equipment/furnaces'][1];
+  const request = h.review(1);
+  await assert.rejects(h.undo(request, false));
+  await assert.rejects(h.undo(request, true, ''));
+  await assert.rejects(h.undo({...request, confirmed:false}));
+  await assert.rejects(h.undo({...request, reason:' '}));
+  await assert.rejects(h.undo({...request, screen:{...f,startedAt:'another cycle'}}));
+  assert.deepEqual(h.data(), before);
+  await h.undo(request);
+  const after = h.data();
+  assert.equal(after['equipment/furnaces'][1].isHeating, false);
+  assert.deepEqual(after['equipment/furnaces'][1].slotData, f.slotData);
+  assert.deepEqual(after['wipList/w1'], before['wipList/w1']);
+  assert.deepEqual(after['equipment/furnaces'][2], before['equipment/furnaces'][2]);
+  const [audit] = Object.values(after).filter(item=>item.kind==='unstarted-heat');
+  assert.deepEqual(audit.original, f);
+  assert.equal(audit.reason, request.reason);
+  assert.equal(audit.actorUid, 'test-admin');
+  await assert.rejects(h.undo(request));
+  assert.equal(h.commits(), 1);
+  assert.equal(h.logs.length, 0);
+});
+
+test('a failed audit does not unlock the assignment', async () => {
+  const h=setup({failCommit:true}),before=h.data();
+  await assert.rejects(h.undo(h.review(1)), /atomic commit failure/);
+  assert.deepEqual(h.data(),before);
+  assert.equal(h.logs.length,0);
+});
+
+test('a peer completion invalidates a stale review, a fresh correction preserves the pending split', async () => {
+  const h = setup(pairedLoad()), stale = h.review(2);
+  await h.complete(1);
+  const before=h.data();
+  await assert.rejects(h.undo(stale),/로트가 변경/);
+  assert.deepEqual(h.data(),before);
+  await h.undo(h.review(2));
+  const waiting=h.data();
+  assert.equal(waiting['wipList/w1'].heatFurnaceSplit.awaitingStart,true);
+  assert.equal(waiting['wipList/w1'].heatFurnaceSplit.reservedAt,'2026-09-23 12:00:00');
+  assert.deepEqual(waiting['equipment/furnaces'][2].slotData,before['equipment/furnaces'][2].slotData);
+  assert.deepEqual(waiting['equipment/shrinkDesks'],before['equipment/shrinkDesks']);
+  h.refresh(); await h.complete(2); h.refresh(); await h.complete(2);
+  assert.equal(h.logs.length,12);
+});
+
+for (const [name, change] of Object.entries({
+  'valid legacy cycle': null,
+  'earlier than reservation': f => { f.startedAt='2026-09-23 11:59:59'; },
+  'future': f => { f.startedAt='2026-09-23 12:00:01'; },
+  'malformed': f => { f.startedAt='2026-09-23'; },
+  'different cycle': f => { f.cycleId='different'; },
+  'different slots': f => { f.slotData.L5.qty--; f.slotData.R5.qty++; },
+  'different quantity': f => { f.slotData.L5.qty--; },
+})) test('old tablet starts reserved furnace, updated tablet confirms: ' + name, async () => {
+  const input=pairedLoad();
+  Object.assign(input.otherFurnace,{isHeating:false,startedAt:''});
+  const h=setup(input);
+  await h.complete(1);
+  h.resyncFurnace(2,f=>{
+    f.isHeating=true; f.startedAt='2026-09-23 12:00:00';
+    if(change)change(f);
+  });
+  const before=h.data();
+  await h.complete(2);
+  if(change){
+    assert.equal(h.alerts.at(-1).type,'error');
+    assert.deepEqual(h.data(),before);
+    assert.equal(h.logs.length,6);
+  } else {
+    assert.equal(h.alerts.at(-1).type,'success');
+    assert.equal(h.logs.length,12);
+    const record=h.data()['wipList/w1'];
+    assert.equal(record.heatFurnaceSplit.legacyStart,true);
+    assert.equal(record.heatFurnaceSplit.startedAt,'2026-09-23 12:00:00');
+    assert.match(record.details,/이전 버전 가동 기록 확인/);
+  }
 });

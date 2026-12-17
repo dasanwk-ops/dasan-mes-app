@@ -52,7 +52,7 @@ function prepareApp(source) {
     fs.mkdirSync(path.dirname(file));
     fs.mkdirSync(path.join(tmp, "tools"));
     fs.writeFileSync(file, source);
-    const build = require("../package.json").scripts.build;
+    const build = require("../package.json").scripts["prepare:base"] + " && node tools/apply-production-safety.cjs";
     for (const [, script] of build.matchAll(/node tools\/(apply-[a-z0-9-]+\.cjs)/g)) {
       const copy = path.join(tmp, "tools", script);
       fs.copyFileSync(path.join(__dirname, script), copy);
