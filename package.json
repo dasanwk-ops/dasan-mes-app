@@ -17,7 +17,7 @@
   },
   "scripts": {
     "start": "node tools/apply-production-safety.cjs --prepare && react-scripts start",
-    "build": "node tools/apply-production-safety.cjs --prepare && react-scripts build",
+    "build": "node tools/apply-production-safety.cjs --prepare && node tools/build-tablet-updates.cjs",
     "test:heat": "node tools/test-heat-completion.cjs",
     "test": "react-scripts test",
     "eject": "react-scripts eject",
@@ -31,7 +31,8 @@
     "pretest:heat": "npm run prepare:mes",
     "pretest:wip-lot-safety": "npm run prepare:mes",
     "pretest:packaging-lot": "npm run prepare:mes",
-    "test:production-safety": "npm run prepare:mes && node --test tools/test-early-wip-safety.cjs tools/test-trace-guard.cjs tools/test-heat-completion.cjs tools/test-packaging-lot.cjs tools/test-label-manufacturing-date.cjs && node tools/test-sheet-loss.cjs"
+    "test:production-safety": "npm run prepare:mes && node --test tools/test-early-wip-safety.cjs tools/test-trace-guard.cjs tools/test-heat-completion.cjs tools/test-packaging-lot.cjs tools/test-label-manufacturing-date.cjs && node tools/test-sheet-loss.cjs",
+    "test:tablet": "npm run prepare:mes && node tools/test-tablet-updates.cjs"
   },
   "browserslist": {
     "production": [
