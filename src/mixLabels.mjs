@@ -25,7 +25,10 @@ export function makeMixPlan(w, bomKg, sample = false) {
     throw Error("원재료 창고 또는 혼합 대기 중인 MIX 로트를 확인해 주세요.");
   }
   // Legacy shade-only work orders belong to 3:45.
-  const product = /^(?:(234|345) )?([A-Z][A-Z0-9.-]{0,11})$/.exec(type);
+  const product = /^(?:(123|234|345) )?([A-Z][A-Z0-9.-]{0,11})$/.exec(type);
+  if (product?.[1] === "123" && (!experimental || !["BL3", "B1"].includes(product[2]))) {
+    throw Error("1:23 라벨은 BL3 또는 B1 실험용 로트에만 사용할 수 있습니다.");
+  }
   if (!product || !/^\d{1,3}(\.\d+)?$/.test(height) || Number(height) <= 0) {
     throw Error("제품, 색상 및 두께를 확인해 주세요.");
   }
@@ -41,7 +44,7 @@ export function makeMixPlan(w, bomKg, sample = false) {
   if (Math.max(counts.bin, counts.tray) > 10000) throw Error("라벨 매수가 너무 많습니다. 작업지시를 확인해 주세요.");
   return {
     source, series: product[1] || "345", shade: product[2],
-    product: product[1] === "234" ? "2:34" : "3:45",
+    product: product[1] === "123" ? "1:23" : product[1] === "234" ? "2:34" : "3:45",
     thickness: height + "T", flag: sample ? "시험 " : experimental ? "실험 " : "",
     full, remainder, grams, weight: kg(grams),
     batches: full + (remainder ? "+1" : "") + "통", counts

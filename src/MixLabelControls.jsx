@@ -14,6 +14,7 @@ function download(plan, kind) {
 
 function StockPanel({ kind, lot, plan, service }) {
   const sample = !service;
+  const directOnly = plan.series === "123";
   const { title, file, size } = MIX_STOCK[kind];
   const count = plan.counts[kind];
   const [index, setIndex] = useState(1);
@@ -22,7 +23,7 @@ function StockPanel({ kind, lot, plan, service }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const lock = useRef(false);
-  useEffect(() => service?.watch(kind, setJob, () => setWatchError(true)), [service, kind]);
+  useEffect(() => directOnly ? undefined : service?.watch(kind, setJob, () => setWatchError(true)), [service, kind, directOnly]);
   const n = Math.min(index, count);
   const row = labelRow(plan, kind, n);
   const current = job?.wipId === lot.id && job.source && sameSource(job, lot) && job.weight === plan.weight;
@@ -86,7 +87,14 @@ function StockPanel({ kind, lot, plan, service }) {
     {sample ? <button type="button" onClick={() => download(plan,kind)}
       className="mt-auto flex items-center justify-center gap-2 rounded-lg bg-indigo-600 hover:bg-indigo-700 py-3 font-bold text-sm text-white">
       <Printer size={16}/>{title} {count}장 · 시험 CSV 받기
-    </button> : <>
+    </button> : directOnly ? <>
+      <p className="text-xs text-slate-600">1:23 실험용은 CSV를 받아 현장 PC에서 출력하세요.</p>
+      {error && <p role="alert" className="text-xs text-red-700">{error}</p>}
+      <button type="button" disabled={busy} onClick={() => run("download")}
+        className="mt-auto rounded-lg bg-indigo-600 hover:bg-indigo-700 py-3 text-sm text-white font-bold">
+        {title} {count}장 · CSV 직접 받기
+      </button>
+    </> : <>
     <div aria-live="polite" className="text-xs leading-5 min-h-[40px] text-slate-600">
       {watchError ? "연결 상태를 확인할 수 없습니다. CSV를 직접 받을 수 있습니다."
         : job === undefined ? "연결 확인 중…" : !job ? "출력 요청 전"

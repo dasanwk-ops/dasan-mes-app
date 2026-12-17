@@ -16,10 +16,11 @@
     "autoprefixer": "^10.0.0"
   },
   "scripts": {
-    "start": "node tools/apply-shipping-quota.cjs && node tools/apply-main-remainder-close.cjs && node tools/apply-order-state-reconcile.cjs && node tools/apply-667-label-date-fallback.cjs && node tools/apply-finished-goods-master.cjs && node tools/apply-mix-labels.cjs && react-scripts start",
-    "build": "node tools/apply-shipping-quota.cjs && node tools/apply-main-remainder-close.cjs && node tools/apply-order-state-reconcile.cjs && node tools/apply-667-label-date-fallback.cjs && node tools/apply-finished-goods-master.cjs && node tools/apply-mix-labels.cjs && react-scripts build",
+    "start": "node tools/apply-shipping-quota.cjs && node tools/apply-main-remainder-close.cjs && node tools/apply-order-state-reconcile.cjs && node tools/apply-667-label-date-fallback.cjs && node tools/apply-finished-goods-master.cjs && node tools/apply-mix-labels.cjs && node tools/apply-trial-123.cjs && react-scripts start",
+    "build": "node tools/apply-shipping-quota.cjs && node tools/apply-main-remainder-close.cjs && node tools/apply-order-state-reconcile.cjs && node tools/apply-667-label-date-fallback.cjs && node tools/apply-finished-goods-master.cjs && node tools/apply-mix-labels.cjs && node tools/apply-trial-123.cjs && react-scripts build",
     "test": "react-scripts test",
     "eject": "react-scripts eject",
+    "test:trial-123": "node tools/test-trial-123.cjs",
     "test:mix-labels": "node tools/test-mix-labels.mjs && node tools/test-mix-label-ui.cjs",
     "test:finished-goods": "node tools/test-finished-goods-master.cjs && node tools/test-finished-goods-ui.cjs && node tools/test-shipping-groups.cjs",
     "test:packaging-lot": "node tools/test-packaging-lot.cjs && node tools/test-label-manufacturing-date.cjs",
