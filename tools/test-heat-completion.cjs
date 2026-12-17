@@ -6,7 +6,8 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 
-const source = fs.readFileSync(path.join(__dirname, '../src/App.js'), 'utf8');
+const { applyFurnaceSplit } = require('./apply-furnace-split.cjs');
+const source = applyFurnaceSplit(fs.readFileSync(path.join(__dirname, '../src/App.js'), 'utf8'));
 const packagingCode = fs.readFileSync(path.join(__dirname, '../src/packagingLot.js'), 'utf8')
   .replaceAll('export const ', 'const ');
 function section(start, end) {
@@ -16,7 +17,7 @@ function section(start, end) {
   return source.slice(from, to);
 }
 const stateCode = section('const HEAT_FURNACE_IDS =', 'const DEFAULT_DRYING_ROOM =');
-const handlerCode = section('  const toggleHeating = async (fid) => {', '\n  const renderFurnace =');
+const handlerCode = section('  const handleFurnaceInfo = async', '\n  const renderFurnace =');
 const clone = value => JSON.parse(JSON.stringify(value));
 const sorted = value => Array.isArray(value) ? value.map(sorted)
   : value && typeof value === 'object'
@@ -31,17 +32,19 @@ const baseFurnace = () => sorted({
   },
 });
 
-function setup({ live = baseFurnace(), screen = live, wip, desks = {}, legacy = false, fid = "1", failCommit = false, retryOnce = false } = {}) {
-  const otherFurnace = { isHeating: true, memo: 'Keep other furnace', slotData: {} };
+function setup({ live = baseFurnace(), screen = live, wip, desks = {}, legacy = false, fid = "1",
+  failCommit = false, retryOnce = false, otherFurnace = { isHeating: true, memo: 'Keep other furnace', slotData: {} },
+  otherWips = [], extraEquipment = {} } = {}) {
   const otherFid = String(fid) === '2' ? '1' : '2';
   let data = {
-    'equipment/furnaces': { [fid]: clone(live), [otherFid]: clone(otherFurnace) },
+    'equipment/furnaces': { [fid]: clone(live), [otherFid]: clone(otherFurnace), ...clone(extraEquipment) },
     'equipment/shrinkDesks': clone(desks),
   };
   if (wip !== null) data['wipList/w1'] = wip || {
     id: 'w1', mixLot: 'TEST-LOT', currentStep: 'step5', qty: 10, details: 'Prior history',
     heatTreatmentHistory: [{ furnaceId: '2', completedAt: 'prior cycle' }],
   };
+  for (const record of otherWips) data[`wipList/${record.id}`] = clone(record);
   const alerts = [], logs = [];
   let commits = 0, autoId = 0;
   const refPath = ref => typeof ref === 'string' ? ref : ref.path;
@@ -53,25 +56,29 @@ function setup({ live = baseFurnace(), screen = live, wip, desks = {}, legacy = 
     getKST: () => '2026-09-23 12:00:00',
     cloneDeep: clone,
     getFurnaceSlotLabel: slot => slot,
-    furnaces: {},
+    furnaces: clone(data['equipment/furnaces']),
     wipList: Object.values(data).filter(value => value.id),
     setAlertModal: alert => alerts.push(alert),
     ctx: { showToast: () => {} },
     console: { error: () => {} },
     logProcessToGoogleSheet: async (...args) => logs.push(args),
     runTransaction: async (_db, callback) => {
-      let writes, result;
-      for (let attempt = 0; attempt < (retryOnce ? 2 : 1); attempt++) {
+      let writes, result, snapshot;
+      for (let attempt = 0; ; attempt++) {
+        assert.ok(attempt < 5, 'Exceeded simulated transaction retries');
+        snapshot = data;
         writes = [];
         result = await callback({
         get: async ref => {
           assert.equal(writes.length, 0, 'All reads precede writes');
-          const value = data[refPath(ref)];
+          const value = snapshot[refPath(ref)];
           return { ref, exists: () => value !== undefined, data: () => clone(value) };
         },
         update: (ref, value) => writes.push(['update', refPath(ref), clone(value)]),
         set: (ref, value) => writes.push(['set', refPath(ref), clone(value)]),
         });
+        // Both completions read the shared equipment documents. Retry if either committed meanwhile.
+        if (snapshot === data && !(retryOnce && attempt === 0)) break;
       }
       if (failCommit) throw new Error('Simulated atomic commit failure');
       const next = clone(data);
@@ -92,8 +99,14 @@ function setup({ live = baseFurnace(), screen = live, wip, desks = {}, legacy = 
     'getFurnaceComparisonKey(fid, liveFurnace) !== getFurnaceComparisonKey(fid, f)',
     'JSON.stringify(liveFurnace) !== JSON.stringify(f)'
   ) : handlerCode;
-  vm.runInContext(`${handler}\nthis.complete = toggleHeating;`, context);
-  return { complete: () => context.complete(fid), alerts, logs,
+  vm.runInContext(`${handler}\nthis.complete = toggleHeating; this.info = handleFurnaceInfo;`, context);
+  return { complete: (id = fid) => context.complete(id), alerts, logs,
+    memo: (id, value) => context.info(id, 'memo', value),
+    // Simulate the local tablet reloading a changed equipment document after the first commit.
+    resyncFurnace: (id, edit) => {
+      edit(data['equipment/furnaces'][id]);
+      context.furnaces[id] = clone(data['equipment/furnaces'][id]);
+    },
     data: () => clone(data), commits: () => commits, otherFurnace, otherFid };
 }
 
@@ -471,6 +484,215 @@ test('retried position split emits only committed children and preserves existin
   const nextSlots = Object.values(desk.queue[1].slotData);
   assert.deepEqual(nextSlots.map(slot => slot.wipId).sort(), children.map(child => child.documentId).sort());
   assert.equal(nextSlots.reduce((sum, slot) => sum + slot.qty, 0), 10);
+});
+
+
+// Synthetic 24-slot load. Each furnace also contains one complete unrelated WIP.
+function pairedLoad({ edges = true } = {}) {
+  const rootLot = 'MIX-990101-001-A';
+  const wip = { ...positionParent(82), mixLot: rootLot, originalLot: 'MIX-990101-001',
+    productionLot: rootLot, type: 'Test A' };
+  const otherWips = [], furnaces = {};
+  for (const id of ['1', '2']) {
+    const local = { id: 'local' + id, mixLot: `MIX-990101-00${Number(id) + 1}-B`,
+      currentStep: 'step5', qty: 82, type: id === '1' ? 'Test B' : 'Test A', height: '25' };
+    otherWips.push(local);
+    const slotData = {};
+    for (const level of [1, 2, 3, 4, 5, 6]) for (const side of ['L', 'R']) {
+      const src = level >= 5 ? wip : local;
+      const extra = (id === '1' ? ['R2', 'R3', 'L5', 'R5'] : ['L2', 'R2']).includes(side + level);
+      slotData[side + level] = {
+        wipId: src.id, mixLot: src.mixLot, type: src.type, height: src.height, qty: extra ? 11 : 10,
+        ...(level === 1 || (edges && level === 6) ? { separateHeatLot: true } : {}),
+      };
+    }
+    furnaces[id] = { ...baseFurnace(), startedAt: `2026-09-23 08:0${id}:00`,
+      operator: 'operator-' + id, memo: 'memo-' + id, slotData };
+  }
+  return { live: furnaces[1], otherFurnace: furnaces[2], wip, otherWips };
+}
+
+for (const first of [1, 2]) test(`paired load: H${first} completes first, keeps remaining WIP and produces unique traceable LOTs`, async () => {
+  const second = 3 - first;
+  const input = pairedLoad(), parent = input.wip;
+  const h = setup({ ...input, retryOnce: true });
+  const before = h.data();
+  const splitQty = { 1: 42, 2: 40 };
+  const sum = rows => rows.reduce((total, row) => total + row.qty, 0);
+  await h.complete(first);
+  assert.equal(h.alerts.at(-1).type, 'success', h.alerts.at(-1).message);
+  const midway = h.data(), remaining = midway['wipList/w1'];
+  assert.deepEqual(midway['equipment/furnaces'][second], before['equipment/furnaces'][second]);
+  assert.deepEqual(midway[`wipList/local${second}`], before[`wipList/local${second}`]);
+  assert.equal(midway['equipment/shrinkDesks'][second], undefined);
+  assert.equal(remaining.id, parent.id);
+  assert.equal(remaining.mixLot, parent.mixLot);
+  assert.equal(remaining.currentStep, 'step5');
+  assert.equal(remaining.qty, splitQty[second]);
+  assert.equal(remaining.heatFurnaceSplit.furnaceId, String(second));
+  assert.deepEqual(remaining.heatTreatmentHistory, parent.heatTreatmentHistory);
+  assert.equal(sum(resultingWips(midway)), 246);
+  assert.equal(sum(resultingWips(midway).filter(row => row.currentStep === 'step5_shrink')), 82 + splitQty[first]);
+  assert.equal(h.logs.length, 6);
+  assert.ok(h.logs.every(args => args[1].id !== parent.id));
+
+  // A stale tablet must not be able to release this load twice.
+  await h.complete(first);
+  assert.equal(h.alerts.at(-1).type, 'error');
+  assert.deepEqual(h.data(), midway);
+  assert.equal(h.logs.length, 6);
+  await h.complete(second);
+  assert.equal(h.alerts.at(-1).type, 'success', h.alerts.at(-1).message);
+  const data = h.data(), rows = resultingWips(data);
+  assert.deepEqual(data['equipment/shrinkDesks'][first], midway['equipment/shrinkDesks'][first]);
+  assert.equal(rows.length, 12);
+  assert.equal(new Set(rows.map(row => row.mixLot)).size, rows.length);
+  assert.equal(sum(rows), 246);
+  assert.equal(h.logs.length, rows.length);
+  for (const fid of [1, 2]) {
+    const original = before['equipment/furnaces'][fid];
+    const slots = data['equipment/shrinkDesks'][fid].slotData;
+    assert.equal(data['equipment/furnaces'][fid].isHeating, false);
+    assert.deepEqual(data['equipment/furnaces'][fid].slotData, {});
+    assert.equal(Object.keys(slots).length, 12);
+    assert.equal(sum(Object.values(slots)), 82 + splitQty[fid]);
+    for (const [key, source] of Object.entries(original.slotData)) {
+      const slot = slots[key], child = data['wipList/' + slot.wipId];
+      const expectedLot = source.separateHeatLot ? `${source.mixLot}-H${fid}-${key}`
+        : source.wipId === parent.id ? `${parent.mixLot}-H${fid}` : source.mixLot;
+      assert.equal(slot.mixLot, expectedLot);
+      assert.equal(child.mixLot, expectedLot);
+      assert.equal(child.id, slot.wipId);
+      assert.equal(slot.qty, source.qty);
+      assert.equal(child.currentStep, 'step5_shrink');
+      assert.equal(sum(child.furnaceSlots), child.qty);
+      assert.equal(child.heatTreatmentHistory.at(-1).startedAt, original.startedAt);
+      assert.ok(child.furnaceSlots.every(s => String(s.furnaceId) === String(fid)));
+      assert.ok(child.furnaceSlots.some(s => s.slotId === key && s.qty === source.qty));
+      const log = h.logs.find(args => args[1].id === child.id);
+      assert.equal(log[1].mixLot, expectedLot);
+      assert.equal(log[1].qty, child.qty);
+      assert.equal(log[2], original.operator);
+      assert.equal(log[3].equipment, fid + '호기');
+      if (source.wipId !== parent.id) continue;
+      assert.equal(child.qty, source.separateHeatLot ? 10 : splitQty[fid] - 20);
+      assert.equal(child.originalLot, undefined);
+      assert.equal(child.productionLot, undefined);
+      assert.equal(child.heatFurnaceSplit.sourceMixLot, parent.mixLot);
+      assert.equal(child.heatFurnaceSplit.sourceWipId, parent.id);
+      assert.equal(child.heatFurnaceSplit.sourceQty, 82);
+      assert.equal(child.heatFurnaceSplit.furnaceId, String(fid));
+      if (source.separateHeatLot) assert.equal(child.heatPositionLot.sourceMixLot, parent.mixLot);
+      assert.equal(child.orderId, parent.orderId);
+      assert.deepEqual(child.materials, parent.materials);
+      assert.deepEqual(child.heatTreatmentHistory.slice(0, -1), parent.heatTreatmentHistory);
+      assert.equal(child.packLot, undefined);
+      assert.equal(child.labelPrintHistory, undefined);
+      assert.equal(child.packagingLotLineage.at(-1).packLot, parent.packLot);
+      assert.ok(child.details.includes(parent.mixLot));
+      assert.ok(log[3].details.includes(parent.mixLot));
+    }
+  }
+  await h.complete(second);
+  assert.equal(h.commits(), 2);
+  assert.equal(h.logs.length, 12);
+  assert.deepEqual(h.data(), data);
+});
+
+test('paired load without flagged positions still splits LOT, history and packaging identity by furnace', async () => {
+  const input = pairedLoad({ edges: false }), h = setup(input);
+  for (const fid of ['1', '2']) {
+    await h.complete(fid);
+    assert.equal(h.alerts.at(-1).type, 'success', h.alerts.at(-1).message);
+    const mixLot = `${input.wip.mixLot}-H${fid}`;
+    const child = resultingWips(h.data()).find(row => row.mixLot === mixLot);
+    assert.equal(child.qty, fid === '1' ? 42 : 40);
+    assert.equal(child.packLot, undefined);
+    assert.equal(child.furnaceSlots.length, 4);
+    assert.equal(h.data()['equipment/shrinkDesks'][fid].slotData.L5.mixLot, mixLot);
+  }
+});
+
+test('simultaneous completion retries on the latest equipment and logs only committed children', async () => {
+  const h = setup(pairedLoad());
+  await Promise.all([h.complete(1), h.complete(2)]);
+  assert.equal(h.commits(), 2);
+  const data = h.data(), rows = resultingWips(data);
+  assert.equal(rows.length, 12);
+  assert.equal(rows.reduce((total, row) => total + row.qty, 0), 246);
+  assert.ok(rows.every(row => row.currentStep === 'step5_shrink'));
+  assert.deepEqual(h.logs.map(args => args[1].id).sort(), rows.map(row => row.documentId).sort());
+  assert.deepEqual(Object.keys(data['equipment/shrinkDesks']).sort(), ['1', '2']);
+});
+
+for (const [name, change] of Object.entries({
+  'same total moved between slots': f => { f.slotData.L5.qty--; f.slotData.R5.qty++; },
+  'new start time': f => { f.startedAt = '2026-09-24 09:00:00'; },
+  'different edge marker': f => { delete f.slotData.R6.separateHeatLot; },
+})) test(`remaining load rejects a changed reservation even after screen refresh: ${name}`, async () => {
+  const h = setup(pairedLoad());
+  await h.complete(1);
+  assert.equal(h.commits(), 1);
+  h.resyncFurnace(2, change);
+  const before = h.data();
+  await h.complete(2);
+  assert.match(h.alerts.at(-1).message, /잔여 로트/);
+  assert.deepEqual(h.data(), before);
+  assert.equal(h.commits(), 1);
+  assert.equal(h.logs.length, 6);
+});
+
+for (const queued of [false, true]) test(`paired load rejects its source already on a ${queued ? 'queued' : 'current'} measurement batch`, async () => {
+  const duplicate = { batchId: 'duplicate', step: 1, slotData: { R3: { wipId: 'w1', qty: 10 } } };
+  const desk = queued ? { batchId: 'active', step: 2, slotData: { L1: { wipId: 'old', qty: 7 } }, queue: [duplicate] } : duplicate;
+  const h = setup({ ...pairedLoad(), desks: { 2: desk } }), before = h.data();
+  await h.complete(1);
+  assert.match(h.alerts.at(-1).message, /수축률 측정대|대기열/);
+  assert.deepEqual(h.data(), before);
+  assert.equal(h.commits(), 0);
+  assert.equal(h.logs.length, 0);
+});
+
+test('a stale tablet can save a memo only on the unchanged furnace, never restoring the completed one', async () => {
+  const h = setup(pairedLoad());
+  await h.complete(1);
+  assert.equal(h.commits(), 1);
+  const expected = h.data();
+  await h.memo(2, 'still heating');
+  expected['equipment/furnaces'][2].memo = 'still heating';
+  assert.equal(h.commits(), 2);
+  assert.deepEqual(h.data(), expected);
+  await h.memo(1, 'obsolete');
+  assert.equal(h.alerts.at(-1).type, 'error');
+  assert.equal(h.commits(), 2);
+  assert.deepEqual(h.data(), expected);
+  assert.equal(h.logs.length, 6);
+});
+
+for (const [name, change] of Object.entries({
+  'underallocated': input => input.otherFurnace.slotData.L5.qty--,
+  'overallocated': input => input.otherFurnace.slotData.L5.qty++,
+  'extra allocation despite a full local load': input => { input.wip.qty = 42; },
+  'unstable allocation on an idle furnace': input => { input.otherFurnace.isHeating = false; },
+  'different MIX on the other furnace': input => { input.otherFurnace.slotData.L5.mixLot = 'MIX-OTHER'; },
+  'same total with invalid slot quantities': input => {
+    input.otherFurnace.slotData.L5.qty = 0;
+    input.otherFurnace.slotData.R5.qty = 20;
+  },
+  'third allocation on the lab desk': input => {
+    input.otherFurnace.slotData.L5.qty--;
+    input.extraEquipment = { lab: { slotData: { SINGLE: { ...input.live.slotData.L5, qty: 1 } } } };
+  },
+  'transaction failure': input => { input.failCommit = true; },
+})) test(`paired load rejects ${name} atomically without sending logs`, async () => {
+  const input = pairedLoad();
+  change(input);
+  const h = setup(input), before = h.data();
+  await h.complete();
+  assert.equal(h.alerts.at(-1).type, 'error');
+  assert.equal(h.commits(), 0);
+  assert.deepEqual(h.data(), before);
+  assert.equal(h.logs.length, 0);
 });
 
 function assignmentScreen(fid, slotId) {
