@@ -1,5 +1,5 @@
 "use strict";
-// Prepares a browser build only. The manufacturing transformations remain untouched.
+// Apply the flow checks after the base manufacturing transformations.
 const fs=require("node:fs");
 const path=require("node:path");
 const crypto=require("node:crypto");
@@ -371,7 +371,7 @@ function prepareSources(dir) {
   for(const name of ["App.js","MixLabelControls.jsx","FinishedGoodsMaster.jsx","index.js"]) {
     const original=fs.readFileSync(path.join(dir,name),"utf8");
     let code=original.replace(/\r\n/g,"\n");
-    if(name==="App.js")code=prepareApp(code);
+    if(name==="App.js")code=require("./apply-flow.cjs").applyFlow(prepareApp(code));
     else if(name==="index.js"){
       code=once(code,'import { createRoot } from "react-dom/client";','import { launch } from "./mesSession";');
       code=once(code,'const root = createRoot(document.getElementById("root"));\n','');
@@ -399,6 +399,7 @@ module.exports={prepareApp,prepareSources,manifest};
 if(require.main===module) {
   const dir=path.join(root,"src"), out=path.join(root,"build");
   execFileSync(process.execPath,["--test","tools/test-heat-completion.cjs"],{cwd:root,stdio:"inherit",windowsHide:true});
+  execFileSync(process.execPath,["tools/test-flow.cjs"],{cwd:root,stdio:"inherit",windowsHide:true});
   const source=prepareSources(dir);
   const version=process.env.VERCEL_GIT_COMMIT_SHA||crypto.randomBytes(20).toString("hex");
   if(!/^[0-9a-f]{40}$/.test(version))throw Error("Unknown release ID");
