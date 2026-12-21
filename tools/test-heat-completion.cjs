@@ -7,7 +7,8 @@ const path = require('node:path');
 const vm = require('node:vm');
 
 const { applyFurnaceSplit } = require('./apply-furnace-split.cjs');
-const source = applyFurnaceSplit(fs.readFileSync(path.join(__dirname, '../src/App.js'), 'utf8'));
+const {applyPartialHeat}=require('./apply-partial-heat.cjs');
+const source = applyPartialHeat(applyFurnaceSplit(fs.readFileSync(path.join(__dirname, '../src/App.js'), 'utf8')));
 const packagingCode = fs.readFileSync(path.join(__dirname, '../src/packagingLot.js'), 'utf8')
   .replaceAll('export const ', 'const ');
 function section(start, end) {
@@ -33,7 +34,7 @@ const baseFurnace = () => sorted({
 });
 
 function setup({ live = baseFurnace(), screen = live, wip, desks = {}, legacy = false, fid = "1",
-  failCommit = false, retryOnce = false, otherFurnace = { isHeating: true, memo: 'Keep other furnace', slotData: {} },
+  reviewPartial = false, failCommit = false, retryOnce = false, otherFurnace = { isHeating: true, memo: 'Keep other furnace', slotData: {} },
   otherWips = [], extraEquipment = {} } = {}) {
   const otherFid = String(fid) === '2' ? '1' : '2';
   let data = {
@@ -45,7 +46,7 @@ function setup({ live = baseFurnace(), screen = live, wip, desks = {}, legacy = 
     heatTreatmentHistory: [{ furnaceId: '2', completedAt: 'prior cycle' }],
   };
   for (const record of otherWips) data[`wipList/${record.id}`] = clone(record);
-  const alerts = [], logs = [];
+  const alerts = [], logs = [], questions = [];
   let commits = 0, autoId = 0;
   const refPath = ref => typeof ref === 'string' ? ref : ref.path;
   const context = vm.createContext({
@@ -59,7 +60,7 @@ function setup({ live = baseFurnace(), screen = live, wip, desks = {}, legacy = 
     furnaces: clone(data['equipment/furnaces']),
     wipList: Object.values(data).filter(value => value.id),
     setAlertModal: alert => alerts.push(alert),
-    ctx: { showToast: () => {} },
+    ctx: { showToast: () => {}, ...(reviewPartial ? {showConfirm:(text,confirm)=>questions.push({text,confirm})} : {}) },
     console: { error: () => {} },
     logProcessToGoogleSheet: async (...args) => logs.push(args),
     runTransaction: async (_db, callback) => {
@@ -101,11 +102,12 @@ function setup({ live = baseFurnace(), screen = live, wip, desks = {}, legacy = 
   ) : handlerCode;
   vm.runInContext(`${handler}\nthis.complete = toggleHeating; this.info = handleFurnaceInfo;`, context);
   return { complete: (id = fid) => context.complete(id), alerts, logs,
+    questions, changeWip:fn=>fn(data["wipList/w1"]),
     memo: (id, value) => context.info(id, 'memo', value),
     undo: (request, admin = true, uid = 'test-admin') => context.undoHeatStart(request, admin, uid),
     review: fid => ({fid, screen:clone(data['equipment/furnaces'][fid]),confirmed:true,actor:'test',reason:'mistaken start before firing',
       reviewed:Object.fromEntries(Object.entries(data).filter(([k])=>k.startsWith('wipList/')).map(([,w])=>[w.id,context.heatReviewKey(w)]))}),
-    refresh: () => { context.furnaces = clone(data['equipment/furnaces']); },
+    refresh: () => { context.furnaces = clone(data['equipment/furnaces']); context.wipList = clone(Object.values(data).filter(v=>v.id)); },
     // Simulate the local tablet reloading a changed equipment document after the first commit.
     resyncFurnace: (id, edit) => {
       edit(data['equipment/furnaces'][id]);
@@ -925,4 +927,202 @@ for (const [name, change] of Object.entries({
     assert.equal(record.heatFurnaceSplit.startedAt,'2026-09-23 12:00:00');
     assert.match(record.details,/이전 버전 가동 기록 확인/);
   }
+});
+
+// Partial-load regression tests. All identities and quantities below are synthetic.
+function partialLoad(expected=97, fid="1", heating=true) {
+  const wip = {...positionParent(expected), mixLot:"MIX-QA-PART-B"};
+  const live = positionLoad([["L2",24],["R2",24]],false);
+  for(const s of Object.values(live.slotData)) s.mixLot=wip.mixLot;
+  if(!heating) Object.assign(live,{isHeating:false,startedAt:""});
+  return {wip,live,fid,reviewPartial:true};
+}
+
+for (const [expected,fid] of [[97,"1"],[96,"1"],[97,"2"],[49,"2"]]) {
+  test("partial start and finish conserve "+expected+" on "+fid,async()=>{
+    const h=setup({...partialLoad(expected,fid,false),retryOnce:true});
+    const before=h.data();
+    await h.complete();
+    assert.equal(h.questions.length,1);
+    assert.match(h.questions[0].text,new RegExp("재공 "+expected+"개 중 "+fid+"호기 48개"));
+    assert.match(h.questions[0].text,new RegExp("미배정 "+(expected-48)+"개"));
+    assert.deepEqual(h.data(),before);
+    assert.equal(h.commits(),0);
+    await h.questions[0].confirm();
+    assert.equal(h.commits(),1);
+    assert.deepEqual(h.data()["wipList/w1"],before["wipList/w1"]);
+    assert.equal(h.data()["equipment/furnaces"][fid].isHeating,true);
+    assert.equal(h.logs.length,0);
+    h.refresh();
+    const active=h.data();
+    await h.complete();
+    assert.equal(h.questions.length,2);
+    assert.deepEqual(h.data(),active);
+    await h.questions[1].confirm();
+    const after=h.data();
+    assert.equal(h.commits(),2);
+    assert.deepEqual(after["equipment/furnaces"][h.otherFid],h.otherFurnace);
+    assert.equal(after["equipment/furnaces"][fid].isHeating,false);
+    const waiting=after["wipList/w1"], kids=resultingWips(after).filter(w=>w.currentStep==="step5_shrink");
+    assert.equal(waiting.qty,expected-48);
+    assert.equal(waiting.mixLot,before["wipList/w1"].mixLot);
+    assert.equal(waiting.currentStep,"step5");
+    assert.deepEqual(waiting.heatTreatmentHistory,before["wipList/w1"].heatTreatmentHistory);
+    assert.equal(waiting.heatPartialCount,1);
+    assert.equal(waiting.packLot,undefined);
+    assert.equal(kids.length,1);
+    const child=kids[0];
+    assert.equal(child.qty,48);
+    assert.equal(child.orderId,waiting.orderId);
+    assert.notEqual(child.id,waiting.id);
+    assert.equal(child.mixLot,waiting.mixLot+"-P01-H"+fid);
+    assert.equal(child.heatFurnaceSplit.sourceWipId,"w1");
+    assert.equal(child.heatFurnaceSplit.sourceQty,expected);
+    assert.equal(child.heatFurnaceSplit.remainingQty,expected-48);
+    assert.equal(child.heatTreatmentHistory.length,2);
+    assert.equal(child.originalLot,undefined);
+    assert.equal(child.packLot,undefined);
+    assert.equal(child.labelPrintHistory,undefined);
+    const desk=after["equipment/shrinkDesks"][fid];
+    for(const s of Object.values(desk.slotData)){
+      assert.equal(s.wipId,child.id);
+      assert.equal(s.mixLot,child.mixLot);
+    }
+    assert.equal(h.logs.length,1);
+    assert.equal(h.logs[0][1].qty,48);
+    await h.questions[1].confirm();
+    assert.equal(h.commits(),2);
+    assert.deepEqual(h.data(),after);
+    assert.equal(h.logs.length,1);
+  });
+}
+
+test("already heating partial load, two cycles, edge and ordinary positions, queue and final balance",async()=>{
+  const opts=partialLoad(97);
+  opts.live.slotData.L1={...opts.live.slotData.L2,separateHeatLot:true};
+  delete opts.live.slotData.L2;
+  const h=setup(opts);
+  await h.complete();
+  await h.questions.at(-1).confirm();
+  assert.equal(h.data()["wipList/w1"].qty,49);
+  const a=h.data()["equipment/shrinkDesks"][1];
+  assert.equal(a.slotData.L1.mixLot,"MIX-QA-PART-B-P01-H1-L1");
+  assert.equal(a.slotData.R2.mixLot,"MIX-QA-PART-B-P01-H1");
+  assert.notEqual(a.slotData.L1.wipId,a.slotData.R2.wipId);
+  h.refresh();
+  h.resyncFurnace(1,f=>Object.assign(f,partialLoad(49).live,{cycleId:"second"}));
+  await h.complete();
+  await h.questions.at(-1).confirm();
+  assert.equal(h.data()["wipList/w1"].qty,1);
+  assert.equal(h.data()["equipment/shrinkDesks"][1].queue[0].slotData.L2.mixLot,"MIX-QA-PART-B-P02-H1");
+  h.refresh();
+  const end=partialLoad(1).live;
+  delete end.slotData.R2;end.slotData.L2.qty=1;
+  h.resyncFurnace(1,f=>Object.assign(f,end,{cycleId:"third"}));
+  await h.complete();
+  assert.equal(h.questions.length,2);
+  const rows=resultingWips(h.data());
+  assert.equal(rows.length,4);
+  assert.equal(rows.reduce((sum,r)=>sum+r.qty,0),97);
+  assert.equal(new Set(rows.map(r=>r.mixLot)).size,4);
+  assert.ok(rows.every(r=>r.currentStep==="step5_shrink"));
+  assert.equal(h.logs.length,4);
+});
+
+test("partial with running peer preserves that assignment and deducts it from free balance",async()=>{
+  const opts=partialLoad();
+  const peer=partialLoad().live;
+  delete peer.slotData.R2;
+  const h=setup({...opts,otherFurnace:peer});
+  await h.complete();
+  assert.match(h.questions[0].text,/다른 호기 24개 · 미배정 25개/);
+  await h.questions[0].confirm();
+  assert.equal(h.data()["wipList/w1"].qty,49);
+  assert.deepEqual(h.data()["equipment/furnaces"][2],peer);
+  h.refresh();
+  await h.complete(2);
+  await h.questions[1].confirm();
+  assert.equal(h.data()["wipList/w1"].qty,25);
+  assert.equal(h.logs.length,2);
+  assert.equal(resultingWips(h.data()).reduce((sum,w)=>sum+w.qty,0),97);
+});
+
+for (const phase of ["start","finish"]) for(const failure of ["quantity","nowFull","peer","desk","commit","otherStep"]){
+  test("partial "+phase+" cancels safely after "+failure,async()=>{
+    const h=setup({...partialLoad(97,"1",phase==="finish"),failCommit:failure==="commit",
+      desks:failure==="desk"?{1:{queue:[{slotData:{L4:{wipId:"w1"}}}]}}:{}});
+    await h.complete();
+    assert.equal(h.questions.length,1);
+    if(failure==="quantity")h.changeWip(w=>w.qty--);
+    if(failure==="nowFull")h.changeWip(w=>w.qty=48);
+    if(failure==="otherStep")h.changeWip(w=>w.currentStep="step6");
+    if(failure==="peer")h.resyncFurnace(2,f=>f.slotData={R2:partialLoad().live.slotData.R2});
+    const before=h.data();
+    await h.questions[0].confirm();
+    assert.equal(h.alerts.at(-1).type,"error");
+    assert.equal(h.commits(),0);
+    assert.deepEqual(h.data(),before);
+    assert.equal(h.logs.length,0);
+  });
+}
+
+for(const [name,change] of Object.entries({
+  excess:x=>x.wip.qty=47,
+  experimental:x=>x.wip.isExperimental=true,
+  pending:x=>x.wip.heatFurnaceSplit={pending:true},
+  invalid:x=>x.live.slotData.L2.qty=-1,
+  wrongThickness:x=>x.live.slotData.L2.height="30",
+  wrongProduct:x=>x.live.slotData.R2.type="other",
+  wrongMix:x=>x.live.slotData.R2.mixLot="MIX-QA-DIFFERENT",
+  wrongLocation:x=>{x.live.slotData.BAD=x.live.slotData.R2;delete x.live.slotData.R2;},
+  mixedLab:x=>x.extraEquipment={lab:{slotData:{SINGLE:{...x.live.slotData.L2,qty:2}}}},
+}))test("no partial override for "+name,async()=>{
+  const opts=partialLoad();change(opts);const h=setup(opts),before=h.data();
+  await h.complete();
+  assert.equal(h.questions.length,0);
+  assert.equal(h.alerts.at(-1).type,"error");
+  assert.deepEqual(h.data(),before);
+  assert.equal(h.commits(),0);
+  assert.equal(h.logs.length,0);
+});
+
+test("two concurrent partial completions require a new review after the first commits", async()=>{
+  const opts=partialLoad();
+  const peer=partialLoad().live;
+  delete peer.slotData.R2;
+  const h=setup({...opts,otherFurnace:peer});
+  await h.complete(1);
+  await h.complete(2);
+  assert.equal(h.questions.length,2);
+  await Promise.all(h.questions.map(x=>x.confirm()));
+  assert.equal(h.commits(),1);
+  assert.equal(h.logs.length,1);
+  const open=h.data()["equipment/furnaces"][1].isHeating?1:2;
+  assert.equal(resultingWips(h.data()).reduce((n,r)=>n+r.qty,0),97);
+  h.refresh();await h.complete(open);await h.questions.at(-1).confirm();
+  assert.equal(h.commits(),2);
+  assert.equal(h.data()["wipList/w1"].qty,25);
+  assert.equal(h.logs.length,2);
+  assert.equal(resultingWips(h.data()).reduce((n,r)=>n+r.qty,0),97);
+});
+test("a mixed furnace finishes full and reviewed partial rows atomically",async()=>{
+  const opts=partialLoad(),next={...opts.wip,id:"other",mixLot:"MIX-QA-OTHER",qty:8};
+  opts.live.slotData.R3={...opts.live.slotData.L2,qty:8,wipId:next.id,mixLot:next.mixLot};
+  const h=setup({...opts,otherWips:[next]});
+  await h.complete();
+  assert.equal(h.questions.length,1);
+  await h.questions[0].confirm();
+  assert.equal(h.data()["wipList/other"].currentStep,"step5_shrink");
+  assert.equal(h.data()["wipList/w1"].qty,49);
+  assert.equal(h.logs.length,2);
+  assert.equal(resultingWips(h.data()).reduce((n,r)=>n+r.qty,0),105);
+});
+test("a second full lot with invalid data blocks the whole reviewed furnace",async()=>{
+  const opts=partialLoad(),next={...opts.wip,id:"other",mixLot:"MIX-QA-OTHER",qty:7};
+  opts.live.slotData.R3={...opts.live.slotData.L2,qty:8,wipId:next.id,mixLot:next.mixLot};
+  const h=setup({...opts,otherWips:[next]}),before=h.data();
+  await h.complete();await h.questions[0].confirm();
+  assert.equal(h.commits(),0);
+  assert.deepEqual(h.data(),before);
+  assert.equal(h.logs.length,0);
 });

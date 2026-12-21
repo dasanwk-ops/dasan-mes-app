@@ -338,6 +338,7 @@ function once(source,needle,replacement) {
 }
 function prepareApp(source){
   let code=source.replace(/\r\n/g,"\n");
+  code=require("./apply-partial-heat.cjs").applyPartialHeat(code);
   code=guardAdmin(guardLate(guardHeat(guardEarly(code))),"App.js");
   for(const sdk of ["app","auth","firestore"])code=once(code,'from "firebase/'+sdk+'";','from "./mesSession";');
   code='import {useUpdateHold, useRelease, ReleaseBar, sessionForUpdate, sendSheet} from "./mesSession";\n'+code;
@@ -397,6 +398,7 @@ function manifest(dir,version){
 module.exports={prepareApp,prepareSources,manifest};
 if(require.main===module) {
   const dir=path.join(root,"src"), out=path.join(root,"build");
+  execFileSync(process.execPath,["--test","tools/test-heat-completion.cjs"],{cwd:root,stdio:"inherit",windowsHide:true});
   const source=prepareSources(dir);
   const version=process.env.VERCEL_GIT_COMMIT_SHA||crypto.randomBytes(20).toString("hex");
   if(!/^[0-9a-f]{40}$/.test(version))throw Error("Unknown release ID");
