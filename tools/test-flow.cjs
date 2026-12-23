@@ -434,7 +434,124 @@ async function testExperimentalMeasurements(app) {
   return stats;
 }
 
+// Only the settings component is evaluated. Keep all recipes and writes synthetic.
+async function testRecipePercent(app) {
+  const pick = cut(app);
+  const defs = pick("const TRIAL_COLORS =", "const isTrialProduct =") +
+               pick("const trialRatiosValid =", "const trialRatios =");
+  const section = pick("function Step10Settings(", "\n  return (");
+  const bind = Function("env", "with(env){\n" + defs + section +
+    "\nreturn {recipeStatus,handleRatioChange,handleSave,handleSafetyThresholdChange}; }\nreturn Step10Settings; }");
+  const color = "345 QA", other = "234 QA", trial = "123 BL3";
+  const master = {
+    PRODUCT_COLORS:[color,other,trial,"123 B1"],
+    MATERIAL_TYPES:["X","Y","Z","4YF","4YF-Y","5E-P"],
+    RATIO_BY_COLOR:{
+      [color]:{X:0.7123,Y:0.285,Z:0.0027}, [other]:{X:0.33333333,Y:0.66666667},
+      [trial]:{"4YF":0.7,"4YF-Y":0.3,"5E-P":0},"123 B1":{"4YF":0,"4YF-Y":0,"5E-P":0}
+    },
+    SAFETY_THRESHOLD:{X:"45"}, WEIGHT_BY_SERIES:{"234":{"25":520}}, sentinel:{keep:true}
+  };
+  const before = JSON.stringify(master);
+  let state=[], cursor=0, held=false, writes=[], notes=[];
+  const env = {
+    useState(seed) {
+      const i = cursor++;
+      if (!(i in state)) state[i] = seed;
+      return [state[i], update => {state[i] = typeof update === "function" ? update(state[i]) : update;}];
+    },
+    useEffect:noop,useUpdateHold:v=>{held=v;},cloneDeep:copy,getProductLabel:same,
+    getDocRef:(c,k)=>c+"/"+k,setDoc:async (ref,obj)=>{A(ref==="equipment/settings","settings only");writes.push(copy(obj));},
+    getSeriesHeights:()=>[],Settings:()=>null,Flame:()=>null,Save:()=>null
+  };
+  const props = {masterSettings:master,ctx:{showToast:(s,k)=>notes.push([s,k])}};
+  const editor = bind(env);
+  const render = () => {cursor=0;return editor(props);};
+  const edit = (k,m,v) => {render().handleRatioChange(k,m,v);return render().recipeStatus(k);};
+  const store = async () => {await render().handleSave();return writes.at(-1);};
+  let blocked=0;
+  async function reject(k) {
+    const count = writes.length;
+    notes=[];
+    await store();
+    A(writes.length===count && notes.at(-1)?.[1]==="error" && notes.at(-1)[0].includes(k),["rejected",k,notes]);
+    blocked++;
+  }
+  const info = render().recipeStatus(color);
+  A(!held && !info.warning && info.fields.X.value==="71.23" && info.fields.Z.value==="0.27" && info.total==="합계 100.00%","percent display");
+  A(render().recipeStatus("123 B1").emptyTrial && !render().recipeStatus(trial).warning,"trial setup");
+  A(JSON.stringify(await store())===before,"no edit round trip");
+  edit(color,"X","71.230");
+  A(JSON.stringify(await store())===before && render().recipeStatus(color).fields.X.value==="71.23" && !held,"equal edit releases update hold");
+  const cases=[
+    ["71.22","99.99%","부족"],["71.24","100.01%","초과"],["71.22999","99.99999%","부족"],
+    ["71.2300000001","100.0000000001%","초과"],["0.7123","29.4823%","부족"],
+    ["","확인","입력"],["-1","확인","입력"],["1e2","확인","입력"],["100.01","확인","입력"],
+    ["NaN","확인","입력"],[".","확인","입력"],["70%","확인","입력"]
+  ];
+  for (const [v,total,msg] of cases) {
+    const x=edit(color,"X",v);
+    A(held && x.fields.X.value===v && x.total.includes(total) && x.warning.includes(msg),[v,x]);
+    await reject(color);
+  }
+  A(edit(color,"X","70.").fields.X.value==="70.","decimal draft");
+  edit(color,"Y","29.73");
+  const expected=copy(master);
+  expected.RATIO_BY_COLOR[color]={X:0.70,Y:0.2973,Z:0.0027};
+  A(JSON.stringify(await store())===JSON.stringify(expected),"only changed fractions persisted");
+  state=[];
+  props.masterSettings=copy(expected);
+  A(render().recipeStatus(color).fields.Y.value==="29.73" && !held,"saved percent reload");
+  edit(other,"X","0"); edit(other,"Y","0"); await reject(other);
+  edit(other,"X","100");
+  edit(trial,"4YF","0"); edit(trial,"4YF-Y","100"); await reject(trial);
+  edit(trial,"4YF-Y","0");
+  A(render().recipeStatus(trial).emptyTrial,"unregistered trial");
+  expected.RATIO_BY_COLOR[other]={X:1,Y:0};
+  expected.RATIO_BY_COLOR[trial]={"4YF":0,"4YF-Y":0,"5E-P":0};
+  render().handleSafetyThresholdChange("X","67");
+  expected.SAFETY_THRESHOLD.X="67";
+  A(JSON.stringify(await store())===JSON.stringify(expected),"zero trials and non-BOM settings");
+  state=[];
+  props.masterSettings=copy(master);
+  props.masterSettings.RATIO_BY_COLOR[other]={X:0,Y:0};
+  render().handleSafetyThresholdChange("X","69");
+  A((await store()).SAFETY_THRESHOLD.X==="69","legacy untouched zero row");
+  A(JSON.stringify(master)===before,"master object unmodified");
+
+  // Also render the real JSX and drive its bound input and save handlers during the production build.
+  let jsx=false;
+  if (require.main===module) {
+    const code=require("@babel/core").transformSync(app.slice(app.indexOf("function Step10Settings(")),{
+      babelrc:false,configFile:false,presets:[["@babel/preset-react",{runtime:"classic"}]]
+    }).code;
+    env.React=require("react");
+    const form=Function("env","with(env){\n"+defs+code+"\nreturn Step10Settings;}")(env);
+    const elements=()=>{
+      cursor=0;
+      const tree=form(props),nodes=[];
+      function visit(n){
+        if(Array.isArray(n))return n.forEach(visit);
+        if(n && n.props){nodes.push(n);visit(n.props.children);}
+      }
+      visit(tree);
+      return nodes;
+    };
+    state=[];props.masterSettings=copy(master);
+    const input=elements().find(n=>n.props["aria-label"]===color+" X (%)");
+    A(input?.props.value==="71.23" && input.props.inputMode==="decimal","bound percent input");
+    input.props.onChange({target:{value:"71.22"}});
+    const nodes=elements(),count=writes.length;
+    A(nodes.some(n=>n.props.role==="alert" && JSON.stringify(n.props.children).includes("99.99%")),"inline warning");
+    await nodes.find(n=>n.type==="button" && n.props.onClick).props.onClick();
+    A(writes.length===count && notes.at(-1)[1]==="error","screen blocked invalid save");
+    jsx=true;
+  }
+  return {blocked,jsx,roundTrips:writes.length};
+}
+
 async function verify(app,mix,pack,date){
+ const percent=await testRecipePercent(app);
  const experimental=await testExperimentalMeasurements(app);
  const overrun=await testMoldingOverrun(app);
  const args=[app,mix,pack,date];
@@ -445,7 +562,7 @@ async function verify(app,mix,pack,date){
  A(desk.completed===548&&desk.blocked===548&&desk.unlockRejected===1096,desk);
  A(late.days===1096&&late.shipments===2192&&late.failures===1096&&late.archives===1096&&late.conflicts===1096&&late.zeroHeld===157&&late.shipped+late.defects===late.total,late);
  A(!app.includes("await deleteDoc(getDocRef(res.collection")&&app.includes("if(res.collection!==\"wipList\")")&&app.includes("useUpdateHold(open||busy"),"retention and dirty-state guards");
- return {early,line,mid,desk,late,overrun,experimental};
+ return {early,line,mid,desk,late,overrun,experimental,percent};
 }
 module.exports={verify};
 if(require.main===module){

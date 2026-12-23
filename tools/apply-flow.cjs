@@ -2,6 +2,106 @@
 // Guard the local source context of every change. Abort before writing on drift.
 const digest=s=>{let hash=2166136261;for(let i=0;i<s.length;i++)hash=Math.imul(hash^s.charCodeAt(i),16777619);return hash>>>0;};
 const changes=[
+// Master settings only. The stored ratio schema and production consumers are unchanged.
+[8709,14,2574171572,
+String.raw`                                  {series === "123" && <p className="text-sm text-slate-600">모두 0%이면 미등록 상태입니다. 변경한 비율은 새 시험 발주부터 적용됩니다.</p>}
+                                  {settings.PRODUCT_COLORS.filter(color => color.startsWith(series + " ")).map(color => {
+                                    const row = recipeStatus(color);
+                                    return (
+                                      <div key={color} className={row.warning ? "bg-red-50 p-4 rounded-xl border border-red-300" : "bg-slate-50 p-4 rounded-xl border border-slate-200"}>
+                                        <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
+                                          <div className="font-black text-lg text-slate-800">{getProductLabel(color)} 배합비율</div>
+                                          <div role={row.warning ? "alert" : "status"} className={"text-sm font-bold " + (row.warning ? "text-red-700" : row.emptyTrial ? "text-amber-800" : "text-green-700")}>
+                                            {row.total}{row.warning ? " · " + row.warning : row.emptyTrial ? " · 미등록" : series === "123" ? " · 발주 가능" : ""}
+                                          </div>
+                                        </div>
+                                        <div className="grid grid-cols-2 gap-3">
+                                          {row.materials.map(mat => (
+                                            <label key={mat} className="flex flex-col min-w-0">
+                                              <span className="text-xs font-bold text-slate-600 mb-1">{mat}</span>
+                                              <span className="relative">
+                                                <input type="text" inputMode="decimal" autoComplete="off" aria-label={color + " " + mat + " (%)"}
+                                                  aria-invalid={row.fields[mat].bad} value={row.fields[mat].value}
+                                                  onChange={e => handleRatioChange(color, mat, e.target.value)}
+                                                  className={"w-full border rounded p-2 pr-8 text-sm text-right font-mono " + (row.fields[mat].bad ? "border-red-500" : "border-slate-300")} />
+                                                <span aria-hidden="true" className="absolute right-3 top-1/2 -translate-y-1/2 text-sm font-bold text-slate-500 pointer-events-none">%</span>
+                                              </span>
+                                            </label>
+                                          ))}
+                                        </div>
+                                      </div>
+                                    );
+                                  })}`],
+[8704,1,1271715425,
+String.raw`                      <h3 className="text-lg font-bold mb-4 text-slate-800 border-b pb-2">분류별 소재 배합 비율 (BOM)</h3>
+                      <p className="text-sm text-slate-700 mb-3">백분율(%)로 입력하세요. 25%는 25로 입력합니다. 각 품목의 합계는 100%여야 합니다.</p>`],
+[8596,7,3225081947,
+String.raw`          const nextRatios = { ...settings.RATIO_BY_COLOR };
+          for (const color of Object.keys(ratioEdits)) {
+            const row = recipeStatus(color);
+            if (row.warning) {
+              return ctx.showToast(getProductLabel(color) + " · " + row.total + " · " + row.warning, "error");
+            }
+            nextRatios[color] = row.ratios;
+          }
+          for (const color of TRIAL_COLORS) {
+            const ratios = nextRatios[color];
+            if (Object.values(ratios || {}).some(n => Number(n) !== 0) && !trialRatiosValid(ratios)) {
+              return ctx.showToast(getProductLabel(color) + " 배합비는 4YF를 포함하여 합계 100%로 입력하거나 모두 0%로 두세요.", "error");
+            }
+          }
+          await setDoc(getDocRef("equipment", "settings"), { ...settings, RATIO_BY_COLOR: nextRatios });
+          // An unchanged value may not generate a new snapshot to clear the draft.
+          if (JSON.stringify(nextRatios) === JSON.stringify(settings.RATIO_BY_COLOR)) {
+            setRatioEdits(current => current === ratioEdits ? {} : current);
+          }`],
+[8543,9,696584778,
+String.raw`  // Keep text (including a trailing decimal point) local to the BOM editor.
+  // Only changed cells are converted back to fractions on save.
+  const [ratioEdits, setRatioEdits] = useState({});
+  useUpdateHold(Boolean(Object.keys(ratioEdits).length || (settings !== masterSettings && JSON.stringify(settings) !== JSON.stringify(masterSettings))), "저장하지 않은 공정 설정이 있습니다");
+  useEffect(() => { setSettings(masterSettings); setRatioEdits({}); }, [masterSettings]);
+
+  const handleRatioChange = (color, mat, text) => {
+    setRatioEdits(prev => ({ ...prev, [color]: { ...prev[color], [mat]: text } }));
+  };
+  const formatPercent = number => number.toFixed(10).replace(/0{1,8}$/, "");
+  const recipeStatus = color => {
+    const trial = TRIAL_COLORS.includes(color);
+    const materials = trial ? TRIAL_MATERIALS : settings.MATERIAL_TYPES.filter(m => !TRIAL_POWDERS.includes(m));
+    const ratios = { ...settings.RATIO_BY_COLOR[color] };
+    const edits = ratioEdits[color] || {};
+    const fields = {};
+    const scale = 1e10;
+    let units = 0;
+    let invalid = "";
+    for (const mat of materials) {
+      const original = formatPercent(Number(ratios[mat] ?? 0) * 100);
+      const value = edits[mat] ?? original;
+      const text = value.trim();
+      const n = Number(text);
+      const bad = !/^(?:\d+(?:\.\d{0,10})?|\.\d{1,10})$/.test(text) || !(n >= 0 && n <= 100);
+      fields[mat] = { value, bad };
+      if (bad) {
+        if (!invalid) invalid = mat + "에 0~100 사이의 숫자를 입력하세요. 소수점 아래 10자리까지 가능합니다.";
+        continue;
+      }
+      // Sum decimal percentage units, never rounded display totals or binary fractions.
+      units += Math.round(n * scale);
+      if (edits[mat] !== undefined && n !== Number(original)) ratios[mat] = Number(text + "e-2");
+    }
+    const delta = units - 100 * scale;
+    const total = invalid ? "합계 확인 필요" : "합계 " + formatPercent(units / scale) + "%";
+    const emptyTrial = trial && !invalid && Object.values(ratios).every(v => Number(v) === 0);
+    let warning = invalid;
+    if (!warning && !emptyTrial && delta !== 0) {
+      warning = formatPercent(Math.abs(delta) / scale) + (delta < 0 ? "%p 부족" : "%p 초과") + " · 합계를 100%로 맞춰주세요.";
+    }
+    if (!warning && trial && !emptyTrial && !trialRatiosValid(ratios)) {
+      warning = "시험 배합에는 4YF가 필요합니다. 원료 구성을 확인하세요.";
+    }
+    return { materials, fields, ratios, total, warning, emptyTrial };
+  };`],
 [8516,1,1513160813,
 `              ) : result.collection!=="wipList" || result.data.currentStep!=="step1" ? (<span className="text-sm font-bold text-indigo-700">{result.data.processArchive?"출고 직전 상세 기록 보존":"공정 이력 삭제 보호"}</span>) : (`],
 [8499,0,1480120481,
