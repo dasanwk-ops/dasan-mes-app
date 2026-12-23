@@ -390,6 +390,106 @@ function applyFlow(input){
     if(digest(lines.slice(at-2,at+Math.max(count,1)).join("\n"))!==expected)throw Error("Unexpected flow source near "+at);
   }
   for(const [at,count,_,replacement] of changes)lines.splice(at-1,count,...replacement.split("\n"));
-  return lines.join("\n");
+  return applyMoldingReview(lines.join("\n"));
 }
+
+/** Only patch Step3, after the existing safety and tablet transformations. */
+function applyMoldingReview(source) {
+  const start=source.indexOf("function Step3FirstMolding(");
+  const end=source.indexOf("function Step4SecondMolding(",start);
+  if(start<0||end<=start)throw Error("Missing molding section");
+  let body=source.slice(start,end);
+  function once(from,to){
+    if(body.split(from).length!==2)throw Error("Review 1st molding anchor "+from.slice(0,55));
+    body=body.replace(from,()=>to);
+  }
+  // Keep the initial source for this form. A real-time split can keep the same WIP id.
+  once('  const handleDataChange = (id, f, v) => setFormData((p) => ({ ...p, [id]: { ...(p[id] || {}), [f]: v } }));',
+`  const handleDataChange = (id, f, v) => {
+    const row = pendingWip.find(w=>w.id===id);
+    if(!row)return;
+    setFormData(prev=>{
+      const current=prev[id]||{};
+      const next={...current, moldingBase:current.moldingBase||row, [f]:v};
+      if(f==="actualQty" && !(Number(v)>Number(row.qty)))delete next.overrunReason;
+      return {...prev,[id]:next};
+    });
+  };
+  const resetMoldingRow = row => ctx.showConfirm(
+    row.mixLot+"의 공정 정보가 변경되었습니다. 이 로트에 입력한 값만 지우고 최신 정보로 다시 입력할까요?",
+    ()=>setFormData(prev=>{const next={...prev};delete next[row.id];return next;})
+  );`);
+  once('if (field === "actualQty")', 'if(field==="moldingBase")return !flowSame(value,wip);\n      if (field === "actualQty")');
+  const from=body.indexOf('    if (aQty > inputQty)');
+  const to=body.indexOf('    const dAvg = calcAvg(',from);
+  if(from<0||to<=from||!body.slice(from,to).includes("관리자 수량 보정 후 진행하세요."))throw Error("Review existing overrun guard");
+  once(body.slice(from,to),
+`    if(d.moldingBase && !flowSame(d.moldingBase,wItem))return ctx.showToast("입력 중 로트 정보가 변경되었습니다. 최신 수량과 실물을 확인하세요.","error");
+    const loss = Math.max(0,inputQty-aQty);
+    const excess = Math.max(0,aQty-inputQty);
+    const excessReason = excess ? String(d.overrunReason||"").trim() : "";
+    const zeroYield = aQty === defQty;
+    if(excess && !/^[0-9]+$/.test(String(d.actualQty).trim()))return ctx.showToast("실 성형수량을 숫자로 입력하세요.","error");
+    if(excess && (!excessReason || excessReason.length>250 || /[\\r\\n]/.test(excessReason)))return ctx.showToast("초과 생산 사유를 250자 이내로 입력하세요.","error");
+    if(loss && !String(d.specialNote||"").trim())return ctx.showToast("투입 대비 성형 수량이 줄어든 사유를 특이사항에 입력하세요. 남은 수량을 추후 성형할 경우 작업 전 분할을 이용하세요.","error");
+    if(zeroYield && !String(d.defectReason||"").trim())return ctx.showToast("전량 불량 사유를 입력하세요.","error");
+    if((zeroYield||excess) && (wItem.packLot||wItem.labelPrintedAt||wItem.labelPrintJobId||wItem.shippingPlan))return ctx.showToast("라벨 또는 출고지시가 연결된 로트입니다. 관리자에게 확인하세요.","error");
+    if((loss||excess||zeroYield)&&!confirmed){
+      const review=[
+        wItem.mixLot+" · 1차 성형 · "+String(d.operator).trim(),
+        "투입 "+inputQty+"EA / 실성형 "+aQty+"EA"+(excess?" / 초과 +"+excess+"EA":" / 미성형 "+loss+"EA"),
+        "불량 "+defQty+"EA / 양품 "+(aQty-defQty)+"EA",
+        excess ? "초과 생산 사유 · "+excessReason : "",
+        excess ? "같은 배합에서 나온 수량인지 확인하세요. 추가 원료는 차감되지 않습니다. 다른 로트나 원료를 추가했다면 취소하고 관리자에게 확인하세요." : "",
+        loss ? "미성형분은 손실로 확정됩니다. 잔량을 남기려면 취소 후 작업 전 분할을 선택하세요." : "",
+        zeroYield ? "전량 불량으로 기록하고 관리자 종료를 기다립니다." : "양품만 2차 성형으로 이관합니다.",
+        "이대로 저장하시겠습니까?"
+      ].filter(Boolean).join("\\n");
+      return ctx.showConfirm(review,()=>moveNext(id,true));
+    }
+    const formedAt=getKST();
+    const excessText=excess ? "실성형 "+aQty+"EA / 초과 +"+excess+"EA / 사유 "+excessReason : "";
+
+`);
+  once('const recordDetails = `['+'${getKST()}] [1차성형]', 'const recordDetails = `['+'${formedAt}] [1차성형]');
+  once(' | 투입:${inputQty}EA / 미성형:${loss}EA / 양품:', ' | 투입:${inputQty}EA / ${excess ? excessText : "미성형:"+loss+"EA"} / 양품:');
+  once('      transaction.update(docRef, { qty: aQty - defQty,',
+`      const extra={};
+      if(excess){
+        if(!flowSame(live,wItem)||live.shippingPlan)throw Error("수량 또는 이력이 변경되었습니다. 최신 수량을 확인하세요.");
+        if(String(id).startsWith("T123_")||String(live.type).startsWith("123 ")){
+          if(!String(id).startsWith("T123_")||!validTrialLot(live))throw Error("시험 로트 정보를 확인하세요.");
+        }
+        await ensureWipUnlinked(transaction,id,live,"step3");
+        if(live.moldingOverrunHistory!=null&&!Array.isArray(live.moldingOverrunHistory))throw Error("기존 초과 생산 이력을 확인하세요.");
+        extra.moldingOverrunHistory=[...(live.moldingOverrunHistory||[]),{
+          sourceWipId:id,mixLot:live.mixLot||"",orderId:live.orderId||"",inputQty,actualQty:aQty,excessQty:excess,
+          defectQty:defQty,goodQty:aQty-defQty,reason:excessReason,operator:String(d.operator).trim(),confirmedAt:formedAt
+        }];
+      }
+      transaction.update(docRef, { ...extra, qty: aQty - defQty,`);
+  once('details: d.specialNote || "-"', 'details: excess ? ["투입 "+inputQty+"EA",excessText,"양품 "+(aQty-defQty)+"EA",d.specialNote].filter(Boolean).join(" | ") : d.specialNote || "-"');
+  once('typeof err === "string" ? err : "오류 발생"', 'typeof err === "string" ? err : err?.message || "저장하지 못했습니다. 입력과 최신 상태를 확인하세요."');
+  once('    const actualQtyValue = d.actualQty !== undefined ? d.actualQty : wip.qty;',
+`    const actualQtyValue = d.actualQty !== undefined ? d.actualQty : wip.qty;
+    const overrun = Number.isSafeInteger(Number(actualQtyValue)) ? Math.max(0,Number(actualQtyValue)-Number(wip.qty)) : 0;
+    const stale = d.moldingBase && !flowSame(d.moldingBase,wip);`);
+  once('min="1" max={wip.qty} value={actualQtyValue}', 'min="1" step="1" inputMode="numeric" aria-label="실 성형수량" value={actualQtyValue}');
+  once('성형 압력 및 특이사항 입력 필수.', '실 성형수량은 불량을 포함한 전체 수량입니다. 초과 생산 시 사유를 입력하세요.');
+  once('            <div className="grid grid-cols-1 xl:grid-cols-12 gap-4">',
+`            {stale ? <div role="alert" className="mb-4 rounded-lg border border-red-300 bg-red-50 p-3 text-sm text-red-800">
+              입력 중 로트 정보가 변경되었습니다. 기존 투입 {d.moldingBase.qty}EA, 현재 투입 {wip.qty}EA입니다.
+              <button type="button" onClick={()=>resetMoldingRow(wip)} className="ml-2 border rounded bg-white font-bold p-2">변경 내용 확인 후 다시 입력</button>
+            </div> : overrun>0 && <div className="mb-4 rounded-lg border border-amber-300 bg-amber-50 px-4 py-3">
+              <div role="status" className="text-sm font-bold text-amber-900">초과 생산 +{overrun}EA · 투입 {wip.qty}EA → 실성형 {actualQtyValue}EA</div>
+              <label className="block mt-2 text-sm font-bold text-slate-800">초과 생산 사유 (필수)
+                <input type="text" required maxLength={250} value={d.overrunReason||""} onChange={e=>handleDataChange(wip.id,"overrunReason",e.target.value)}
+                  className="mt-1 w-full rounded-lg border border-amber-400 bg-white p-3 text-base font-medium" placeholder="같은 배합에서 수량이 더 나온 이유를 입력하세요" />
+              </label>
+              <p className="mt-1 text-xs text-amber-900">추가 원료를 사용했거나 다른 로트가 섞인 경우 관리자에게 확인하세요.</p>
+            </div>}
+            <div className="grid grid-cols-1 xl:grid-cols-12 gap-4">`);
+  return source.slice(0,start)+body+source.slice(end);
+}
+
 module.exports={applyFlow};

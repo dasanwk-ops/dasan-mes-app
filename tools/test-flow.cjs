@@ -270,7 +270,128 @@ async function testLate(app,unused,packagingLot,labelManufacturingDate){
 }
 
 
+
+// Use the release handler, including the tablet form, transaction checks and order calculation.
+// Only synthetic WIPs are used. Never connect to a database or sheet.
+async function testMoldingOverrun(app){
+  const part=cut(app.slice(app.indexOf("function Step3FirstMolding("))),sec=cut(app);
+  const shared=sec("const ensureWipUnlinked =","const SyncInput =")+
+    sec("const getOrderProgress =","const DEFAULT_MASTER_SETTINGS =");
+  const bind=factory(app,shared+part("  const handleDataChange =","\n  return ("),"handleDataChange,resetMoldingRow,moveNext,getOrderProgress");
+  const holds=factory(app,part("  useUpdateHold(","  const handleDataChange ="),"");
+  const ui=part('    const actualQtyValue =','1차 성형 완료</button>');
+  A(ui.includes('overrun>0')&&ui.includes('초과 생산 사유 (필수)')&&ui.includes('d.overrunReason')&&!ui.includes('max={wip.qty}'),"overrun UI");
+  const stat={days:0,confirmed:0,blocked:0,stale:0,retries:0,repeat:0,zeroYield:0};
+  function fixture(i,qty=96,extra={}){
+    const w={id:"qa",orderId:"QA-order",mixLot:"MIX-QA-"+i,type:"QA",height:"25",currentStep:"step3",weight:"60.000",qty,
+      details:"[previous]",mixConsumption:{weight:"60.000",qty},moldingOverrunHistory:[{reason:"earlier"}],...extra};
+    const id=w.id,ref="wipList/"+id,db={[ref]:copy(w)},alerts=[],dialogs=[],logs=[],reads=[],writes=[];
+    let held=false;
+    const env={db:null,formData:{},pendingWip:[copy(w)],wipList:[copy(w)],isFullyDefectiveClosed:x=>x.currentStep==="scrapped",
+      getKST:()=>day(i)+" 10:30:00",getDocRef:(c,k)=>c+"/"+k,getSeriesPressure:()=>1,masterSettings:{},validTrialLot:x=>x.trialValid,
+      ctx:{showConfirm:(msg,confirm)=>dialogs.push({msg,confirm}),showToast:(msg,kind)=>alerts.push({msg,kind})},
+      logProcessToGoogleSheet:(...args)=>logs.push(args),useUpdateHold:x=>{held=x},setFormData:f=>{env.formData=f(env.formData)},
+      runTransaction:async(_,fn)=>{
+        for(let attempt=0;;attempt++){
+          const changes=[];
+          await fn({
+            get:async k=>{A(!changes.length,"read after write");reads.push(k);return {exists:()=>!!db[k],data:()=>copy(db[k])}},
+            update:(k,v)=>changes.push([k,copy(v)])
+          });
+          if(env.retry&&!attempt){stat.retries++;continue}
+          if(env.fail)throw Error("simulated offline");
+          for(const [k,v] of changes){A(k===ref,"unrelated write");Object.assign(db[k],v);writes.push(k)}
+          return;
+        }
+      }
+    };
+    const h=bind(env);
+    const edit=values=>Object.entries(values).forEach(([k,v])=>h.handleDataChange(id,k,v));
+    const submit=()=>h.moveNext(id);
+    const fill=(over={})=>edit({actualQty:"98",operator:"QA",defects:"0",overrunReason:"same mix",...over});
+    const current=()=>db[ref];
+    const idle=()=>A(!logs.length&&!writes.length,["unexpected commit",i]);
+    const blocked=()=>{idle();A(!dialogs.length&&alerts.at(-1)?.kind==="error",["expected guard",i]);stat.blocked++};
+    return {db,w,h,env,id,current,edit,fill,submit,dialogs,logs,alerts,reads,writes,idle,blocked,held:()=>{holds(env);return held}};
+  }
+  for(let i=0;i<1096;i++){
+    const q=[96,97,48,1,192][i%5],n=q+(i%5===0?2:i%4+1),bad=i%17===16?n:i%Math.min(4,n);
+    const t=fixture(i,q);
+    t.fill({actualQty:String(n),defects:String(bad),defectReason:"QA defect",specialNote:"note",overrunReason:"   "});
+    await t.submit();t.blocked();
+    t.edit({overrunReason:"same mix"});A(t.held(),"unsaved form hold");
+    await t.submit();t.idle();A(t.dialogs.length===1,"need explicit review");
+    const cancelled=t.dialogs.shift();
+    A([t.w.mixLot,"투입 "+q,"실성형 "+n,"초과 +"+(n-q),"불량 "+bad,"양품 "+(n-bad),"same mix"].every(x=>cancelled.msg.includes(x)),"confirmation totals");
+    t.idle();A(t.held()&&t.env.formData[t.id].overrunReason==="same mix","cancel keeps draft");
+    await t.submit();
+    const accept=t.dialogs.shift().confirm;
+    if(i%11===0){t.env.fail=true;await accept();t.idle();t.env.fail=false;A(t.held(),"retry preserves draft")}
+    t.env.retry=i%7===0;
+    await accept();await accept();
+    const live=t.current(),event=live.moldingOverrunHistory.at(-1);
+    A(live.qty===n-bad&&live.currentStep===(bad===n?"step3":"step4")&&t.logs.length===1&&t.writes.length===1,["overrun transfer",i,t.alerts]);
+    A(live.moldingOverrunHistory.length===2&&event.inputQty===q&&event.actualQty===n&&event.goodQty===n-bad&&event.defectQty===bad&&event.excessQty===n-q&&event.reason==="same mix"&&event.operator==="QA"&&event.sourceWipId===t.id&&event.confirmedAt.startsWith(day(i)),"history");
+    A(live.details.startsWith("[previous]")&&!live.details.includes("미성형:-")&&live.details.includes("same mix")&&live.details.includes("note")&&t.logs[0][3].details.includes("same mix")&&t.logs[0][1].qty===n-bad,"trace");
+    A(JSON.stringify(live.mixConsumption)===JSON.stringify(t.w.mixConsumption)&&live.weight===t.w.weight,"preserve materials");
+    const p=t.h.getOrderProgress({id:t.w.orderId,qty:q},[live],[]);
+    A(p.orderQty===q&&p.remainingQty===Math.max(0,q-n+bad)&&p.overQty===Math.max(0,n-bad-q),"order progress");
+    if(n===bad)stat.zeroYield++;
+    stat.days++;stat.confirmed++;stat.repeat++;
+    const s=fixture(i);s.fill();await s.submit();
+    Object.assign(s.current(),i%2?{qty:48,flowSequence:1}:{details:"newer record"});
+    await s.dialogs.shift().confirm();s.blocked();stat.stale++;
+    s.env.wipList=s.env.pendingWip=[copy(s.current())];
+    await s.submit();s.blocked();A(s.held(),"changed input hold");
+    s.h.resetMoldingRow(s.current());A(s.held(),"reset requires consent");s.dialogs.shift().confirm();
+    A(!s.env.formData[s.id],"row reset");
+  }
+  for(const over of [{operator:" "},{overrunReason:""},{overrunReason:"x".repeat(251)},{actualQty:"98.2"},{actualQty:"1e3"},{actualQty:"0"},{defects:"99"},{defects:"98",defectReason:""},{defects:"-1"}]){
+    const t=fixture(1);t.fill(over);await t.submit();t.blocked();
+  }
+  for(const changes of [{labelPrintedAt:"stamp"},{packLot:"F-QA"},{labelPrintJobId:"job"},{shippingPlan:{qty:1}},{heatFurnaceSplit:{pending:true}},{moldingOverrunHistory:"legacy"},{id:"T123_QA",type:"123 QA",trialValid:false}]){
+    const t=fixture(1,96,changes);t.fill();await t.submit();if(t.dialogs.length)await t.dialogs.shift().confirm();t.blocked();
+  }
+  for(const c of ["furnaces","shrinkDesks","dryingRoom"]){
+    const t=fixture(2);t.fill();await t.submit();
+    t.db["equipment/"+c]=c==="dryingRoom"?{dryingWipIds:[t.id]}:{1:{slotData:{L2:{wipId:t.id}}}};
+    await t.dialogs.shift().confirm();t.blocked();
+  }
+  for(const actual of [95,96]){
+    const t=fixture(3);t.fill();t.edit({actualQty:String(actual),specialNote:"loss"});
+    A(!t.env.formData[t.id].overrunReason,"clear inactive reason");await t.submit();
+    if(actual===95)await t.dialogs.shift().confirm();
+    A(t.current().qty===actual&&t.current().currentStep==="step4"&&t.current().moldingOverrunHistory.length===1&&t.reads.length===1,"original normal and loss paths");
+  }
+
+  // An excess is measured before defects. The same parent record follows the press split
+  // and the final dispatch archive, without creating a separate inventory adjustment.
+  const press=factory(app,cut(app.slice(app.indexOf("function Step4SecondMolding(")))("  const moveNext =","\n  return ("),"moveNext,flowArchive");
+  for(const rejected of [0,1,2]){
+    const t=fixture(2);
+    t.fill({defects:String(rejected),defectReason:"QA"});await t.submit();
+    const accept=t.dialogs.shift().confirm;
+    await accept();await accept();
+    A(t.current().qty===98-rejected&&t.current().currentStep==="step4"&&t.writes.length===1,"96 to 98");
+    const parent=copy(t.current()),children=[];
+    let ids=0,removed=false;
+    const p=press({...t.env,wipList:[parent],getColRef:same,doc:()=>({id:"auto"+ ++ids}),calcAvg:()=>"1",
+      formData:{[t.id]:{operator:"QA",qtyA:48,qtyB:50-rejected}},splitPackagingIdentity:x=>({...x,packagingIdentitySplit:true}),
+      runTransaction:(_,fn)=>fn({get:async()=>({exists:()=>true,data:()=>copy(parent)}),
+        set:(ref,w)=>children.push(copy(w)),delete:()=>{removed=true}})
+    });
+    await p.moveNext(t.id);
+    A(removed&&children.length===2&&children.reduce((sum,x)=>sum+x.qty,0)===98-rejected,"second press split");
+    for(const child of children){
+      const stored=p.flowArchive(child,child.id).fields;
+      A(stored.moldingOverrunHistory.at(-1).sourceWipId===t.id&&stored.mixConsumption.qty===96&&child.details.includes("same mix"),"archive origin");
+    }
+  }
+  return stat;
+}
+
 async function verify(app,mix,pack,date){
+ const overrun=await testMoldingOverrun(app);
  const args=[app,mix,pack,date];
  const early=await testEarly(...args),line=await testLine(...args),mid=await testMid(app),desk=await testDesk(app),late=await testLate(...args);
  A(early.days===1096&&early.partial===548&&early.labels===2192&&!early.qtyErrors&&!early.orderErrors&&!early.stockErrors,early);
@@ -279,7 +400,7 @@ async function verify(app,mix,pack,date){
  A(desk.completed===548&&desk.blocked===548&&desk.unlockRejected===1096,desk);
  A(late.days===1096&&late.shipments===2192&&late.failures===1096&&late.archives===1096&&late.conflicts===1096&&late.zeroHeld===157&&late.shipped+late.defects===late.total,late);
  A(!app.includes("await deleteDoc(getDocRef(res.collection")&&app.includes("if(res.collection!==\"wipList\")")&&app.includes("useUpdateHold(open||busy"),"retention and dirty-state guards");
- return {early,line,mid,desk,late};
+ return {early,line,mid,desk,late,overrun};
 }
 module.exports={verify};
 if(require.main===module){
