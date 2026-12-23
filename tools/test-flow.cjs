@@ -390,7 +390,52 @@ async function testMoldingOverrun(app){
   return stat;
 }
 
+// Read the actual final-build averaging function and run each saved handler
+// against an in-memory transaction. No production records or network access.
+async function testExperimentalMeasurements(app) {
+  const stats={cases:0,stored:0,blocked:0};
+  const cases=[
+    {values:["99.10","",""],expect:"99.10",mass:"0.00"},
+    {values:["","99.10","99.30"],expect:"99.20",mass:"0.00"},
+    {values:["99.10","99.20","99.30"],expect:"99.20",mass:"99.20"},
+    {values:[""," ",""],expect:"-",mass:"0.00"},
+    {values:["99.10","invalid",""],expect:"입력오류",mass:"0.00"}
+  ];
+  for(const [step,next] of [[3,4],[4,5]]) {
+    const block=app.slice(app.indexOf("function Step"+step),app.indexOf("function Step"+next));
+    const sec=cut(block);
+    const avg=sec("  const calcAvg =","  const moveNext =");
+    const handler=sec("  const moveNext =","\n  return (");
+    const bind=factory(app,avg+handler,"calcAvg,moveNext");
+    A(block.includes("wip.isExperimental === true")&&block.includes("1~3"),"experimental preview and labels");
+    for(const c of cases) for(const experimental of [true,false]) {
+      let w={id:"qa",qty:3,type:"QA",height:"25",orderId:"order",mixLot:"MIX-QA",isExperimental:experimental,currentStep:"step"+step,details:"prior"};
+      let saved=[],logs=[],alerts=[],idx=0;
+      const [v1,v2,v3]=c.values;
+      const fields=step===3?{d1:v1,d2:v2,d3:v3,h1:v1,h2:v2,h3:v3,w1:"600",w2:"602",w3:""}:
+      {qtyA:1,qtyB:2,d1A:v1,d2A:v2,d3A:v3,h1A:v1,h2A:v2,h3A:v3,d1B:v1,d2B:v2,d3B:v3,h1B:v1,h2B:v2,h3B:v3};
+      const data={operator:"QA",actualQty:"3",...fields};
+      const ctx={showToast:(msg,kind)=>alerts.push(kind),showConfirm:()=>{throw Error("unexpected confirmation")}};
+      const env={ctx,db:null,formData:{qa:data},pendingWip:[w],wipList:[w],getSeriesPressure:()=>75,masterSettings:{},getKST:()=> "2027-01-01 12:00:00",getColRef:same,getDocRef:(c,id)=>({id}),doc:()=>({id:"child"+ ++idx}),splitPackagingIdentity:copy,
+        logProcessToGoogleSheet:(...args)=>logs.push(args),runTransaction:async(_,fn)=>fn({get:async()=>({exists:()=>true,data:()=>copy(w)}),update:(_,x)=>saved.push({...w,...x}),set:(_,x)=>saved.push(copy(x)),delete:noop})};
+      const b=bind(env),expected=experimental?c.expect:c.mass;
+      A(b.calcAvg(v1,v2,v3,2,experimental)===expected,["avg",step,experimental,c]);
+      await b.moveNext(w.id);stats.cases++;
+      if(expected==="입력오류"){A(!saved.length&&!logs.length&&alerts.at(-1)==="error","invalid not saved");stats.blocked++;continue}
+      A(saved.length===(step===3?1:2)&&logs.length===saved.length,[step,experimental,c,alerts]);
+      for(const [i,row] of saved.entries()){
+        A(row.details.includes("직경:"+expected+"mm")&&row.details.includes("높이:"+expected+"mm")&&row.details.startsWith("prior"),["history",step,c]);
+        A(logs[i][3].measurements.includes("직경:"+expected+"mm")&&logs[i][3].measurements.includes("높이:"+expected+"mm"),["sheet",step,c]);
+        if(step===3)A(logs[i][3].measurements.includes("무게:"+(experimental?"601.0":"0.0")+"g"),"weight average");
+      }
+      stats.stored+=saved.length;
+    }
+  }
+  return stats;
+}
+
 async function verify(app,mix,pack,date){
+ const experimental=await testExperimentalMeasurements(app);
  const overrun=await testMoldingOverrun(app);
  const args=[app,mix,pack,date];
  const early=await testEarly(...args),line=await testLine(...args),mid=await testMid(app),desk=await testDesk(app),late=await testLate(...args);
@@ -400,7 +445,7 @@ async function verify(app,mix,pack,date){
  A(desk.completed===548&&desk.blocked===548&&desk.unlockRejected===1096,desk);
  A(late.days===1096&&late.shipments===2192&&late.failures===1096&&late.archives===1096&&late.conflicts===1096&&late.zeroHeld===157&&late.shipped+late.defects===late.total,late);
  A(!app.includes("await deleteDoc(getDocRef(res.collection")&&app.includes("if(res.collection!==\"wipList\")")&&app.includes("useUpdateHold(open||busy"),"retention and dirty-state guards");
- return {early,line,mid,desk,late,overrun};
+ return {early,line,mid,desk,late,overrun,experimental};
 }
 module.exports={verify};
 if(require.main===module){

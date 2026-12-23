@@ -390,7 +390,7 @@ function applyFlow(input){
     if(digest(lines.slice(at-2,at+Math.max(count,1)).join("\n"))!==expected)throw Error("Unexpected flow source near "+at);
   }
   for(const [at,count,_,replacement] of changes)lines.splice(at-1,count,...replacement.split("\n"));
-  return applyMoldingReview(lines.join("\n"));
+  return applyExperimentalMoldingAverages(applyMoldingReview(lines.join("\n")));
 }
 
 /** Only patch Step3, after the existing safety and tablet transformations. */
@@ -490,6 +490,53 @@ function applyMoldingReview(source) {
             </div>}
             <div className="grid grid-cols-1 xl:grid-cols-12 gap-4">`);
   return source.slice(0,start)+body+source.slice(end);
+}
+
+// Trial LOTs may have only one or two physical specimens. All other LOTs
+// retain the original three-reading rules and precision.
+function applyExperimentalMoldingAverages(source) {
+  for (const [name, next, row, groups] of [
+    ["Step3FirstMolding", "Step4SecondMolding", "wItem", [["d", 2], ["h", 2], ["w", 1]]],
+    ["Step4SecondMolding", "Step5HeatTreatment", "wipItem", [["dA", 2], ["hA", 2], ["dB", 2], ["hB", 2]]]
+  ]) {
+    const start=source.indexOf("function "+name+"("), end=source.indexOf("function "+next+"(",start);
+    if(start<0||end<=start)throw Error("Missing experimental measurement section: "+name);
+    let body=source.slice(start,end);
+    const once=(from,to)=>{
+      if(body.split(from).length!==2)throw Error("Experimental measurement anchor: "+name+" "+from.slice(0,60));
+      body=body.replace(from,()=>to);
+    };
+    const original='  const calcAvg = (v1, v2, v3, dec = 2) => v1 && v2 && v3 ? ((Number(v1) + Number(v2) + Number(v3)) / 3).toFixed(dec) : (0).toFixed(dec);';
+    once(original,`  const calcAvg = (v1, v2, v3, dec = 2, experimental = false) => {
+    if (!experimental) return v1 && v2 && v3 ? ((Number(v1) + Number(v2) + Number(v3)) / 3).toFixed(dec) : (0).toFixed(dec);
+    const values = [v1, v2, v3].filter(v => v != null && String(v).trim() !== "").map(Number);
+    if (!values.length) return "-";
+    if (values.some(v => !Number.isFinite(v) || v <= 0)) return "입력오류";
+    return (values.reduce((sum, v) => sum + v, 0) / values.length).toFixed(dec);
+  };`);
+    for (const [group, dec] of groups) {
+      const key=group[0], suffix=group.slice(1);
+      const call="calcAvg(d."+key+"1"+suffix+", d."+key+"2"+suffix+", d."+key+"3"+suffix+", "+dec+")";
+      if(body.split(call).length!==3)throw Error("Expected preview and save measurement: "+name+" "+group);
+      body=body.replace(call,()=>call.slice(0,-1)+", "+row+".isExperimental === true)");
+      body=body.replace(call,()=>call.slice(0,-1)+", wip.isExperimental === true)");
+    }
+    if(name==="Step3FirstMolding") {
+      const marker='    const defectStr =';
+      once(marker,'    if (wItem.isExperimental === true && [dAvg, hAvg, wAvg].includes("입력오류")) return ctx.showToast("실험 성형 치수·무게를 양수로 입력해주세요.", "error");\n'+marker);
+      for(const label of ["직경","높이","무게"])once("<span>"+label+" (3회)</span>", "<span>"+label+' ({wip.isExperimental === true ? "1~3회" : "3회"})</span>');
+    } else {
+      const marker='    const noteStr =';
+      once(marker,'    if (wipItem.isExperimental === true && (((qtyA > 0 || defA > 0) && [dAvgA, hAvgA].includes("입력오류")) || ((qtyB > 0 || defB > 0) && [dAvgB, hAvgB].includes("입력오류")))) return ctx.showToast("실험 성형 치수를 양수로 입력해주세요.", "error");\n'+marker);
+      for(const label of ["직경","높이"]) {
+        const from=label+"(3)</span>",to=label+'({wip.isExperimental === true ? "1~3" : "3"})</span>';
+        if(body.split(from).length!==3)throw Error("Expected two press labels "+label);
+        body=body.replaceAll(from,to);
+      }
+    }
+    source=source.slice(0,start)+body+source.slice(end);
+  }
+  return source;
 }
 
 module.exports={applyFlow};
